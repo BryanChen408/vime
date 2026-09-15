@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 CURRENT_IP=${CURRENT_IP:-80.48.5.52}
 MASTER_ADDR=${MASTER_ADDR:-${CURRENT_IP}}
 SOCKET_IFNAME=${SOCKET_IFNAME:-ens1f3}
-POLAR_ROLLOUT_URL=${POLAR_ROLLOUT_URL:-http://${CURRENT_IP}:8180}
+POLAR_ROLLOUT_URL=${POLAR_ROLLOUT_URL:-http://80.48.5.66:8180}
 VLLM_ROUTER_IP=${VLLM_ROUTER_IP:-${CURRENT_IP}}
 VLLM_ROUTER_PORT=${VLLM_ROUTER_PORT:-8001}
 RUN_ID=${RUN_ID:-qwen36_polar_pd_sync_${PD_E2E_RUN_TAG:-$(date +%Y%m%d-%H%M%S)}}
@@ -71,6 +71,8 @@ export FEAT_PREFIX_CACHE=0
 [ -f "${VLLM_PD_CONFIG}" ] \
    || { echo "[start_sync_pd][FATAL] PD config not found: ${VLLM_PD_CONFIG}" >&2; exit 1; }
 
+export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,80.48.5.52,80.48.5.66,.huawei.com,local,.local}"
+export no_proxy="${no_proxy:-$NO_PROXY}"
 export POLAR_ROLLOUT_URL VLLM_ROUTER_IP VLLM_ROUTER_PORT RUN_ID LOG_FILE
 export VLLM_SERVED_MODEL_NAME=${VLLM_SERVED_MODEL_NAME:-/home/docker/Qwen3.6-35B-A3B}
 export VLLM_GPU_MEM_UTIL=${VLLM_GPU_MEM_UTIL:-0.70}

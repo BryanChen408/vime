@@ -317,7 +317,7 @@ else
    SCHED_ARGS=(
       --rollout-max-async-level "${POLAR_MAX_ASYNC_LEVEL:-1}"
       --rollout-scheduler-mode session_pool
-      --rollout-max-active-sessions "${POLAR_MAX_ACTIVE_SESSIONS:-16}"
+      --rollout-max-active-sessions "${POLAR_MAX_ACTIVE_SESSIONS:-48}"
       --rollout-release-on-postrun
    )
 fi
@@ -619,6 +619,11 @@ cleanup_rollout_residue() {
    done
    return 0
 }
+
+# raylet 的默认 FD 软上限(1024)在 16 actor + 多引擎 + 多 polar 轮询源的规模下
+# 会在长 run 中被击穿(实测 raylet 914/1024 → socket() EMFILE 全集群瘫痪)。
+# raylet 继承本 shell 的 ulimit,必须在 ray start 之前抬。
+ulimit -n 65536 2>/dev/null || ulimit -n 4096
 
 # ─── Ray(单机 NNODES=1 走 head 分支)+ 启动 ───
 if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
