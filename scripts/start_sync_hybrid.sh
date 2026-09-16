@@ -44,7 +44,7 @@ ROLLOUT_NODE_IP=80.48.5.56 \
 ROLLOUT_NUM_GPUS=24 \
 ROLLOUT_NUM_GPUS_PER_ENGINE=2 \
 FEAT_PD_DISAGG=0 \
-VLLM_SERVED_MODEL_NAME=/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-4t-bf16 \
+VLLM_SERVED_MODEL_NAME=/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020-bf16 \
 VLLM_GPU_MEM_UTIL=0.8 \
 VLLM_GPU_MEM_UTIL_DEDICATED=0.85 \
 MAX_TOKENS_PER_GPU=32768 \
@@ -79,8 +79,9 @@ TASK_QUEUE_ENABLE=1 \
 ROLLOUT_BATCH_SIZE=16  N_SAMPLES_PER_PROMPT=8  GLOBAL_BATCH_SIZE=128  NUM_ROLLOUT=100 \
 FEAT_DP_EXTERNAL_LB=0 FEAT_BALANCE_SCHED=0 FEAT_LB_PROXY=1 FEAT_CROSS_DP_EP=0 \
 FEAT_ROLLOUT_EP=1 FEAT_FLASHCOMM1=1 FEAT_PREFIX_CACHE=1 FEAT_MULTISTREAM_SHARED_EXPERT=1 FEAT_STATIC_KERNEL=0 FEAT_HCCL_AIV=1 \
-OPERATOR_DATA_ROOT=/home/docker/datasets/op_tasks/op_assets_drkernel_2k_difficulty_filtered_v3 \
-OPERATOR_TASK_JSONL=/home/docker/datasets/op_tasks/op_assets_drkernel_2k_difficulty_filtered_v3/operator_tasks.ascendc.jsonl \
+OPERATOR_DATA_ROOT=/home/docker/datasets/ascendc-rl-datasets/NPUKernelBench \
+OPERATOR_TASK_JSONL=/home/docker/datasets/ascendc-rl-datasets/NPUKernelBench/operator_tasks.npukernelbench.01_passed.jsonl \
+OPERATOR_TASKS_DIR=/home/docker/datasets/ascendc-rl-datasets/NPUKernelBench/op_tasks \
 PROFILE_TRAIN=0 \
 PROFILE_TARGET=train_overall \
 PROFILE_STEP_START=1 PROFILE_STEP_END=2 \

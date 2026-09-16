@@ -284,7 +284,7 @@ VLLM_ARGS=(
    --rollout-backend vllm
    --qwen-gdn-backend npu
    --model-name qwen3_5moeforconditionalgeneration
-   --vllm-hf-overrides '{"architectures":["Qwen3_5MoeForConditionalGeneration"]}'
+   --vllm-hf-overrides '{"architectures":["Qwen3_5MoeForConditionalGeneration"],"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":1.5,"original_max_position_embeddings":262144}}}'
    --vllm-router-port "${VLLM_ROUTER_PORT}"
    --vllm-weight-sync-mode native
    --no-vllm-weight-sync-packed

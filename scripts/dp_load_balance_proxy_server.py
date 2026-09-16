@@ -438,52 +438,36 @@ class ProxyState:
                         self.max_active_sessions,
                     )
 
-        if live_loads is not None:
-            if len(live_loads) != len(self.dp_servers):
-                raise ValueError(
-                    f"live load count ({len(live_loads)}) does not match server count ({len(self.dp_servers)})"
-                )
-
-            # Avoid adding live and sticky pressure: both can describe the same KV
-            # blocks.  Their maximum is the dominant resource pressure. active_tokens
-            # remains a short-lived live-metrics-lag reservation, while the sticky
-            # estimate prevents an idle long-running session from disappearing from
-            # the primary score between turns.
-            def _live_key(i: int):
-                server = self.dp_servers[i]
-                capacity = server.kv_capacity_units
-                physical_pressure = live_loads[i].kv_cache_usage + server.active_tokens / capacity
-                sticky_pressure = server.estimated_session_kv_tokens / capacity
-                projected_pressure = max(physical_pressure, sticky_pressure) + token_count / capacity
-                return (
-                    projected_pressure,
-                    live_loads[i].waiting_requests,
-                    live_loads[i].running_requests + server.active_requests,
-                    server.active_sessions,
-                    i,
-                )
-
-            return min(
-                candidates,
-                key=_live_key,
+        if live_loads is not None and len(live_loads) != len(self.dp_servers):
+            raise ValueError(
+                f"live load count ({len(live_loads)}) does not match server count ({len(self.dp_servers)})"
             )
 
-        # Metrics unavailable: use the same dominant-pressure rule with the
-        # capacity-aware proxy counters. Capacity quota protection remains active
-        # only when /server_info discovery was authoritative.
-        return min(
-            candidates,
-            key=lambda i: (
-                max(
-                    self.dp_servers[i].estimated_session_kv_tokens,
-                    self.dp_servers[i].active_tokens,
-                )
-                / self.dp_servers[i].kv_capacity_units
-                + token_count / self.dp_servers[i].kv_capacity_units,
-                self.dp_servers[i].active_sessions,
+        def _session_key(i: int):
+            server = self.dp_servers[i]
+            capacity = server.kv_capacity_units
+            live = live_loads[i] if live_loads is not None else None
+            physical_pressure = server.active_tokens / capacity
+            if live is not None:
+                physical_pressure += live.kv_cache_usage
+            sticky_pressure = server.estimated_session_kv_tokens / capacity
+            # These estimates can describe the same KV blocks; avoid summing them.
+            projected_pressure = max(physical_pressure, sticky_pressure) + token_count / capacity
+            return (
+                # A small session count must not attract work to an already-full
+                # engine. This is a pressure estimate, not a memory admission guarantee.
+                projected_pressure >= 1.0,
+                # Long sessions return between tool calls. Balance their count
+                # before transient KV/request load, proportionally to KV capacity.
+                server.active_sessions / capacity,
+                projected_pressure,
+                live.waiting_requests if live is not None else 0.0,
+                live.running_requests + server.active_requests if live is not None else server.active_requests,
                 i,
-            ),
-        )
+            )
+
+        # The same session-first order applies when live metrics are unavailable.
+        return min(candidates, key=_session_key)
 
     async def select_server_by_session(self, session_id: str, token_count: float) -> int:
         """Session 亲和:同一 session_id(vime 每条 rollout sample 一个)恒定钉在同一引擎,
@@ -504,6 +488,9 @@ class ProxyState:
         [2026-09-02] 将长期 session 负债提升为主压力，并按 /server_info 的实际 KV
           容量分摊全局 active-session 上限。防止当前 KV 刚释放但仍绑定大量长 session
           的引擎继续吸入新会话；配额全满时只告警并按压力 fail-open，不拒绝请求。
+
+        [2026-09-15] 候选引擎先避开预计 KV 满载，再按 session 数/容量排序，
+          KV 压力和排队数用于后续比较。避免短暂空闲吸入过多长期会话。
         """
         now = time.monotonic()
         self._maybe_prune_sessions(now)

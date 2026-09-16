@@ -158,6 +158,43 @@ def test_real_kv_pressure_still_protects_physically_full_engine():
     assert asyncio.run(_exercise()) == 1
 
 
+@pytest.mark.parametrize("with_live_metrics", [True, False], ids=["live", "fallback"])
+@pytest.mark.parametrize(
+    "capacities,counts,kv_tokens,kv_usage,max_sessions,expected",
+    [
+        ([100.0, 100.0], [4, 1], [10.0, 60.0], [0.05, 0.6], None, 1),
+        ([100.0, 100.0], [1, 4], [95.0, 10.0], [0.95, 0.1], None, 1),
+        ([100.0, 100.0], [2, 2], [60.0, 10.0], [0.6, 0.1], None, 1),
+        ([100.0, 200.0], [2, 3], [10.0, 120.0], [0.1, 0.6], None, 1),
+        ([100.0, 100.0], [2, 3], [70.0, 10.0], [0.7, 0.1], 4, 0),
+    ],
+    ids=["idle-but-many-sessions", "few-but-full", "count-tie", "larger-capacity", "quotas-full"],
+)
+def test_session_count_precedes_transient_load_without_overfilling(
+    with_live_metrics, capacities, counts, kv_tokens, kv_usage, max_sessions, expected,
+):
+    state = LB.ProxyState(
+        [("127.0.0.1", 8160), ("127.0.0.1", 8161)],
+        capacity_units=capacities,
+        max_active_sessions=max_sessions,
+    )
+    for server, count, tokens in zip(state.dp_servers, counts, kv_tokens, strict=True):
+        server.active_sessions = count
+        server.estimated_session_kv_tokens = tokens
+    state.read_live_server_loads = AsyncMock(
+        return_value=[LB.LiveServerLoad(usage, 0.0, 0.0) for usage in kv_usage]
+        if with_live_metrics else None
+    )
+
+    async def _exercise():
+        try:
+            return await _assign_and_finish(state, "new-session", token_count=10.0)
+        finally:
+            await _close_state(state)
+
+    assert asyncio.run(_exercise()) == expected
+
+
 def test_concurrent_new_sessions_reserve_load_before_metrics_catch_up():
     state = LB.ProxyState(
         [("127.0.0.1", 8200), ("127.0.0.1", 8201)],

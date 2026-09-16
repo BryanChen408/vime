@@ -239,8 +239,8 @@ publish_observer_log_pointer() {
 
 # ─── 参数分组 ───
 CKPT_ARGS=(
-   --hf-checkpoint ${HF_CKPT:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-4t-bf16}
-   --ref-load ${REF_LOAD:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-4t_torch_dist}
+   --hf-checkpoint ${HF_CKPT:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020-bf16}
+   --ref-load ${REF_LOAD:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020_torch_dist}
    --save ${SAVE:-/workspace/Qwen3.6-35B-A3B_vime_polar}/
    --save-hf "${SAVE_HF:-/workspace/Qwen3.6-35B-A3B_vime_polar/rollout_{rollout_id}}"
    --save-interval 5
@@ -381,7 +381,7 @@ fi
 
 OPTIMIZER_ARGS=(
    --optimizer adam
-   --lr 3e-6
+   --lr 5e-6
    --lr-decay-style constant
    --weight-decay 0.1
    --adam-beta1 0.9
@@ -572,6 +572,10 @@ cleanup_rollout_residue() {
 }
 
 # ─── Ray(单机 NNODES=1 走 head 分支)+ 启动 ───
+# raylet 的 gRPC 连接数随 worker/引擎数增长(192 预启动 worker + 引擎 + 跨机通道):
+# 实测容器入口默认 soft nofile=1024 时 raylet FD 打满,socket() 失败 Too many open files。
+# 必须在 ray start 前显式提限(limit 启动时继承,与交互 shell 的值无关;不超过 hard)。
+ulimit -n 524288 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
    ray stop --force
    rm -rf "${RAY_TEMP_DIR}"
