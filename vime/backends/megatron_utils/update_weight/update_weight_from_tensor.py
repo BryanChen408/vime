@@ -374,13 +374,21 @@ class UpdateWeightFromTensor:
         all_refs.extend(refs_colocated)
 
         if self.use_distribute and self._is_distributed_src_rank:
+            # Packed HCCL broadcast (one flat buffer per chunk) for the remote
+            # engines; consumer clones each tensor, safe for MoE layerwise
+            # reload. compressed-tensors post-processing keeps the legacy
+            # per-tensor path.
+            packed = getattr(self.args, "vllm_weight_sync_packed", True) and not (
+                self.quantization_config
+                and self.quantization_config.get("quant_method") == "compressed-tensors"
+            )
             refs_distributed = update_weights_from_distributed(
                 self._group_name,
                 self._model_update_groups,
                 self.weight_version,
                 self.distributed_rollout_engines,
                 hf_named_tensors,
-                packed=False,
+                packed=packed,
             )
             if refs_distributed:
                 all_refs.extend(refs_distributed)

@@ -202,6 +202,10 @@ class UpdateWeightFromDistributed:
         """
         Non-expert (TP) pass → barrier → expert (EP) pass → barrier. Each iterator
         yields broadcast-ready chunks (bucketing happens internally).
+
+        The expert pass always runs: packed only changes the wire format (one
+        flat broadcast per chunk instead of one per tensor), not the set of
+        params sent. With packed=True and no expert params the pass is a no-op.
         """
         use_vllm_packed = self._use_vllm_packed()
         if self._hf_weight_iterator is not None:
@@ -215,10 +219,9 @@ class UpdateWeightFromDistributed:
             self._update_bucket_weights_from_distributed(hf_chunk, pbar=pbar, packed=use_vllm_packed)
         dist.barrier(group=get_gloo_group())
 
-        if not use_vllm_packed:
-            for hf_chunk in self._iter_expert_chunks():
-                self._update_bucket_weights_from_distributed(hf_chunk, pbar=pbar, packed=False)
-            dist.barrier(group=get_gloo_group())
+        for hf_chunk in self._iter_expert_chunks():
+            self._update_bucket_weights_from_distributed(hf_chunk, pbar=pbar, packed=use_vllm_packed)
+        dist.barrier(group=get_gloo_group())
 
     def _sync_bridge_weights_to_rollout_engines(self, pbar: tqdm | None, *, use_vllm_packed: bool) -> None:
         """
@@ -237,10 +240,19 @@ class UpdateWeightFromDistributed:
         dist.barrier(group=get_gloo_group())
 
     def _use_vllm_packed(self) -> bool:
-        """Use vLLM packed weight transfer (one-shot metadata + trainer_send_weights)."""
+        """Use vLLM packed weight transfer (one-shot metadata + trainer_send_weights).
+
+        Historically MoE models were forced onto the unpacked per-tensor path
+        for two reasons, both now resolved:
+          1. the HCCL backend had no packed implementation — it now does
+             (vllm_ascend hccl_engine + packed_layout, one flat broadcast per
+             chunk, consumer clones every tensor so layerwise reload can
+             safely defer reads);
+          2. with packed=True the expert pass in ``_send_weights`` was skipped
+             entirely, leaving expert weights stale — the pass now always runs
+             and merely carries the packed flag through.
+        """
         if not getattr(self.args, "vllm_weight_sync_packed", True):
-            return False
-        if any(".experts." in name for name, _ in named_params_and_buffers(self.args, self.model)):
             return False
         if self.quantization_config and self.quantization_config.get("quant_method") == "compressed-tensors":
             return False
