@@ -407,7 +407,7 @@ VLLM_ARGS=(
    --rollout-backend vllm
    --qwen-gdn-backend npu
    --model-name qwen3_5moeforconditionalgeneration
-   --vllm-hf-overrides '{"architectures":["Qwen3_5MoeForConditionalGeneration"]}'
+   --vllm-hf-overrides "${QWEN36_VLLM_HF_OVERRIDES}"
    --vllm-router-ip "${VLLM_ROUTER_IP}"
    --vllm-router-port "${VLLM_ROUTER_PORT}"
    --vllm-weight-sync-mode native
@@ -460,6 +460,25 @@ MISC_ARGS=(
 )
 
 # ─── 特性开关(默认全 OFF = baseline 逐位不变)───
+if [ "${FEAT_YARN}" = "1" ]; then
+   PERF_ARGS+=(--max-position-embeddings "${MAX_POSITION_EMBEDDINGS:-${SEQ_LENGTH:-131072}}")
+   VLLM_ARGS+=(--vllm-allow-long-max-model-len)
+fi
+# FEAT_MEM_HISTORY=1:torch 显存分配历史 + 异常/达步数快照(配合 VIME_MEM_PROBE=1 的逐 microbatch
+#   显存日志,定位 train-step OOM)。快照落 MEM_SNAPSHOT_DIR(默认 logs/mem_history_<ts>)。
+if [ "${FEAT_MEM_HISTORY:-0}" = "1" ]; then
+   MISC_ARGS+=(--record-memory-history --memory-recorder torch
+      --memory-snapshot-dir "${MEM_SNAPSHOT_DIR:-/workspace/vime/logs/mem_history_$(date +%Y%m%d-%H%M%S)}"
+      --memory-snapshot-path snapshot.pickle
+      --memory-snapshot-num-steps "${MEM_SNAPSHOT_NUM_STEPS:-1}")
+fi
+# FORGE_DUMP=<rollout_dump.pt>:rollout 改由 vime.rollout.forge_load 从 dump 直接出训练样本。
+#   引擎/offload/权重同步/polar 网关全部照常,只跳过数小时生成 —— 用于快速复现 train-step OOM
+#   (dump 与原 step 数据一致,显存曲线可对齐)。argparse 同名后者覆盖,故追加即生效。
+if [ -n "${FORGE_DUMP:-}" ]; then
+   ROLLOUT_ARGS+=(--rollout-function-path vime.rollout.forge_load.generate_rollout
+      --load-forge-rollout-data "${FORGE_DUMP}")
+fi
 [ "${FEAT_ASYNC_SCHED:-0}" = "1" ] && VLLM_ARGS+=(--vllm-async-scheduling)
 EP_ON=0
 # FEAT_CROSS_DP_EP=1:跨 DP EP —— DP(external-LB)+ EP 同开,EP world=dp×tp。vLLM 自动 flatten
@@ -531,7 +550,7 @@ if [ "${PROFILE_OP:-0}" = "1" ]; then
    VLLM_ARGS+=(--vllm-profiler-config "${_PROF_JSON}")
    echo "[profile-op] ON dir=${PROFILE_DIR} max_iters=${PROFILE_MAX_ITERS:-20} rpc_timeout=${VLLM_RPC_TIMEOUT}" >&2
 fi
-echo "[feat] async=${FEAT_ASYNC_SCHED:-0} flashcomm1=${FEAT_FLASHCOMM1:-0} ep=${EP_ON} prefix_cache=${FEAT_PREFIX_CACHE:-0} multistream=${FEAT_MULTISTREAM_SHARED_EXPERT:-0} static_kernel=${FEAT_STATIC_KERNEL:-0} hccl_aiv=${FEAT_HCCL_AIV:-0} lb_proxy=${FEAT_LB_PROXY:-0} dp_external_lb=${FEAT_DP_EXTERNAL_LB:-0} balance_sched=${FEAT_BALANCE_SCHED:-0} train_expandable=${FEAT_TRAIN_EXPANDABLE:-0} vllm_keep_expandable=${VIME_VLLM_KEEP_EXPANDABLE:-0} opt2=${FEAT_OPT2:-0} cross_dp_ep=${FEAT_CROSS_DP_EP:-0}"
+echo "[feat] yarn=${FEAT_YARN} async=${FEAT_ASYNC_SCHED:-0} flashcomm1=${FEAT_FLASHCOMM1:-0} ep=${EP_ON} prefix_cache=${FEAT_PREFIX_CACHE:-0} multistream=${FEAT_MULTISTREAM_SHARED_EXPERT:-0} static_kernel=${FEAT_STATIC_KERNEL:-0} hccl_aiv=${FEAT_HCCL_AIV:-0} lb_proxy=${FEAT_LB_PROXY:-0} dp_external_lb=${FEAT_DP_EXTERNAL_LB:-0} balance_sched=${FEAT_BALANCE_SCHED:-0} train_expandable=${FEAT_TRAIN_EXPANDABLE:-0} vllm_keep_expandable=${VIME_VLLM_KEEP_EXPANDABLE:-0} opt2=${FEAT_OPT2:-0} cross_dp_ep=${FEAT_CROSS_DP_EP:-0}"
 
 # ─── 清本节点 rollout 卡残留(只清 $ASCEND_RT_VISIBLE_DEVICES 钉的卡)───
 # 上个 run 异常结束后,vllm 栈(ray::VLLMEngine / vllm serve / EngineCore / Worker)
