@@ -1,5 +1,6 @@
 import logging
 import os
+import pickle
 import time
 import traceback
 from contextlib import contextmanager
@@ -32,15 +33,16 @@ class TrainProfiler:
         self._step_hi = args.profile_step_end - 1
         # rank 门(verl 同款:开启但未指定 PROFILE_RANKS → 只采 rank 0)
         self._this_rank = True
-        if self._enabled and torch.distributed.is_available() and torch.distributed.is_initialized():
+        if (
+            (self._enabled or args.record_memory_history)
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
             _env = os.environ.get("PROFILE_RANKS")
             _allow = {int(x) for x in _env.split(",") if x.strip()} if _env else {0}
             self._this_rank = torch.distributed.get_rank() in _allow
         self._memory_profiler_overall = None
-        if (
-            self._enabled and self._this_rank
-            and args.record_memory_history and ("train_overall" in self._targets)
-        ):
+        if self._this_rank and args.record_memory_history:
             self._memory_profiler_overall = _BaseMemoryProfiler.create(args)
             self._memory_profiler_overall.start()
 
@@ -60,6 +62,29 @@ class TrainProfiler:
 
     @contextmanager
     def stage(self, name: str, rollout_id: int = None):
+        try:
+            with self._stage(name, rollout_id):
+                yield
+        except Exception:
+            # The innermost failing stage dumps first, without a distributed barrier.
+            recorder = self._memory_profiler_overall
+            if recorder is not None:
+                self._memory_profiler_overall = None
+                logger.exception("[memory-history] failure stage=%s rollout=%s", name, rollout_id)
+                try:
+                    recorder._path_dump.with_suffix(".error.txt").write_text(
+                        f"stage={name} rollout={rollout_id}\n{traceback.format_exc()}"
+                    )
+                except Exception:
+                    logger.exception("Failed to save training traceback")
+                try:
+                    recorder.stop()
+                except Exception:
+                    logger.exception("Failed to dump memory history; preserving training error")
+            raise
+
+    @contextmanager
+    def _stage(self, name: str, rollout_id: int = None):
         """包一个阶段/整步。命中:进入时新建 profiler 并 start,退出时 step+stop 落盘。"""
         if not self._want(name, rollout_id):
             yield
@@ -81,6 +106,7 @@ class TrainProfiler:
             and (rollout_id == s - 1)
         ):
             self._memory_profiler_overall.stop()
+            self._memory_profiler_overall = None
 
     def iterate_train_actor(self, iterator):
         return _profile_simple_loop(iterator, self.args, name="train_actor")
@@ -172,6 +198,7 @@ class _BaseMemoryProfiler:
             Path(args.memory_snapshot_dir)
             / f"memory_snapshot_time{time.time()}_rank{torch.distributed.get_rank()}_{args.memory_snapshot_path}"
         )
+        self._path_dump.parent.mkdir(parents=True, exist_ok=True)
 
     def start(self):
         raise NotImplementedError
@@ -182,19 +209,16 @@ class _BaseMemoryProfiler:
 
 class _TorchMemoryProfiler(_BaseMemoryProfiler):
     def start(self):
-        if is_npu():
-            # torch.cuda.memory._record_memory_history 是 CUDA-only;NPU 侧暂无等价物,
-            # 先告警跳过(不影响算子级 profiling)。
-            logger.warning("[profiler] record_memory_history 暂不支持 NPU,跳过内存快照采集。")
-            return
-        logger.info("Attach OOM dump memory history.")
+        self._device = torch.npu if is_npu() else torch.cuda
+        logger.info("Recording allocation history and stacks; snapshot path: %s", self._path_dump)
 
-        torch.cuda.memory._record_memory_history(
-            max_entries=1000000,
-            # record stack information for the trace events
-            # trace_alloc_record_context=True,
+        self._device.memory._record_memory_history(
+            max_entries=int(os.environ.get("MEMORY_HISTORY_MAX_ENTRIES", "100000")),
             stacks="all",
         )
+        if is_npu():
+            # NPU has no Python OOM observer; stage() saves on the original exception.
+            return
 
         def oom_observer(device, alloc, device_alloc, device_free):
             logger.info(
@@ -207,11 +231,15 @@ class _TorchMemoryProfiler(_BaseMemoryProfiler):
         torch._C._cuda_attach_out_of_memory_observer(oom_observer)
 
     def stop(self):
-        if is_npu():
-            return
         logger.info(f"Dump memory snapshot to: {self._path_dump}")
-        torch.cuda.memory._dump_snapshot(self._path_dump)
-        torch.cuda.memory._record_memory_history(enabled=None)
+        try:
+            # Avoid NPU _dump_snapshot's fallback profiler, which can conflict with
+            # an active operator profiler. _snapshot includes allocation stacks/OOM events.
+            with self._path_dump.open("wb") as stream:
+                pickle.dump(self._device.memory._snapshot(), stream)
+            self._path_dump.with_suffix(".summary.txt").write_text(self._device.memory_summary())
+        finally:
+            self._device.memory._record_memory_history(enabled=None)
 
 
 class _MemrayMemoryProfiler(_BaseMemoryProfiler):

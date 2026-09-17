@@ -1,5 +1,6 @@
 import copy
 import dataclasses
+import logging
 import os
 
 import torch
@@ -23,6 +24,8 @@ from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParall
 # (bit-identical to longctx) while keeping this module importable on non-NPU machines.
 from .hf_attention import HuggingfaceAttention, _load_hf_config
 from .qwen_gdn_backend import get_causal_conv1d, get_chunk_gated_delta_rule
+
+logger = logging.getLogger(__name__)
 
 try:
     from fla.modules import FusedRMSNormGated
@@ -581,6 +584,16 @@ class Attention(HuggingfaceAttention):
             self.input_layernorm = RMSNorm(self.hf_config.hidden_size, eps=self.hf_config.rms_norm_eps)
 
     def hf_forward(self, hidden_states, packed_seq_params):
+        # [QWEN36_DEBUG_SHAPE] 回放 pp=1 h=0 崩溃定位:norm 的输入(崩溃现场张量)
+        # 与 linear_attn 的输出(h=0 的产出点)各记一行。
+        _dbg_shape = os.environ.get("QWEN36_DEBUG_SHAPE", "0") == "1"
+        if _dbg_shape:
+            logger.info(
+                "[SHAPE] norm_in rank=%d layer=%s shape=%s",
+                torch.distributed.get_rank(),
+                self.hf_layer_idx,
+                tuple(hidden_states.shape),
+            )
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.linear_attn(
             hidden_states=hidden_states,
@@ -588,6 +601,13 @@ class Attention(HuggingfaceAttention):
             # MindSpeed ring convention (no leading 0) under CP>1, so prefer the stashed copy.
             cu_seqlens=getattr(packed_seq_params, "cu_seqlens_gdn", packed_seq_params.cu_seqlens_q),
         )
+        if _dbg_shape:
+            logger.info(
+                "[SHAPE] gdn_out rank=%d layer=%s shape=%s",
+                torch.distributed.get_rank(),
+                self.hf_layer_idx,
+                tuple(hidden_states.shape),
+            )
         return hidden_states
 
 

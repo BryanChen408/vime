@@ -60,9 +60,10 @@ def _log_npu_mem(tag: str, step_id: int = -1) -> None:
         dev_used = (total - free) / g
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
         logger.info(
-            "[MEM %s] step=%d rank=%d torch_alloc=%.2f torch_reserved=%.2f max_reserved=%.2f "
+            "[MEM %s] step=%d rank=%d torch_alloc=%.2f torch_reserved=%.2f max_reserved=%.2f max_alloc=%.2f "
             "device_used=%.2f non_torch=%.2f dev_free=%.2f total=%.2f GiB",
             tag, step_id, rank, npu.memory_allocated() / g, reserved, npu.max_memory_reserved() / g,
+            npu.max_memory_allocated() / g,
             dev_used, dev_used - reserved, free / g, total / g,
         )
     except Exception as e:  # a probe must never break training
@@ -598,11 +599,25 @@ def train_one_step(
                 "max_seq_lens",
                 "teacher_log_probs",
                 "rollout_mask_sums",
+                "sample_indices",
+                "rollout_ids",
             ],
             args.data_pad_size_multiplier,
             args.qkv_format,
             args.allgather_cp,
         )
+
+        if os.environ.get("VIME_MEM_PROBE", "0") == "1":
+            logger.info(
+                "[MEM batch] rollout=%s step=%s rank=%s pp=%s cp=%s vp=%s "
+                "forward_offset=%s samples=%s total_lengths=%s response_lengths=%s local_tokens=%s",
+                rollout_id, step_id, torch.distributed.get_rank(),
+                mpu.get_pipeline_model_parallel_rank(), mpu.get_context_parallel_rank(),
+                mpu.get_virtual_pipeline_model_parallel_rank(), data_iterator.offset,
+                batch.get("sample_indices"), batch["total_lengths"], batch["response_lengths"],
+                batch["tokens"].numel(),
+            )
+            _log_npu_mem("pre-fwd-mb", step_id)
 
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             old_stage = os.environ["ROUTING_REPLAY_STAGE"]
@@ -636,6 +651,14 @@ def train_one_step(
                 forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}
 
             output_tensor = model(**forward_kwargs)
+
+        if os.environ.get("QWEN36_DEBUG_SHAPE", "0") == "1":
+            logger.info(
+                "[SHAPE] stage_out rank=%d pp=%d shape=%s",
+                torch.distributed.get_rank(),
+                mpu.get_pipeline_model_parallel_rank(),
+                tuple(output_tensor.shape) if torch.is_tensor(output_tensor) else type(output_tensor).__name__,
+            )
 
         _log_npu_mem("post-fwd-mb", step_id)  # [MEM PROBE] per-microbatch post-fwd; prints on OOM step BEFORE bwd → catches the 24 GiB
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":

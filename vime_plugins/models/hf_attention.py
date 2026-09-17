@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from abc import ABC, abstractmethod
 
@@ -8,6 +9,8 @@ from megatron.core import mpu, tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.module import MegatronModule
+
+logger = logging.getLogger(__name__)
 
 
 def _load_hf_config(checkpoint_path):
@@ -105,6 +108,17 @@ class HuggingfaceAttention(MegatronModule, ABC):
         # GDN needs the padded leading-0 cu_seqlens; under CP>1 cu_seqlens_q is repointed to the
         # MindSpeed ring convention (no leading 0), so read the stashed GDN copy when present.
         cu_seqlens = getattr(packed_seq_params, "cu_seqlens_gdn", packed_seq_params.cu_seqlens_q)
+
+        # [QWEN36_DEBUG_SHAPE] 回放 pp=1 h=0 崩溃定位:逐层记录进 hf_attention 的形状。
+        if os.environ.get("QWEN36_DEBUG_SHAPE", "0") == "1":
+            logger.info(
+                "[SHAPE] attn_in rank=%d pp=%d layer=%s shape=%s cu=%s",
+                dist.get_rank(),
+                mpu.get_pipeline_model_parallel_rank(),
+                getattr(self, "hf_layer_idx", "?"),
+                tuple(hidden_states.shape),
+                cu_seqlens.tolist() if torch.is_tensor(cu_seqlens) else cu_seqlens,
+            )
 
         if self.args.sequence_parallel:
             # tensor_parallel_output_grad=False: the linear attention after this
