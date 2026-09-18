@@ -281,6 +281,22 @@ ROLLOUT_ARGS=(
    --rollout-seed "${ROLLOUT_SEED:-42}"
 )
 
+# TRAIN_ONLY_DUMP=<rollout_dump.pt>:只训练模式(不起任何引擎、不走 polar、不做权重同步)。
+#   --load-debug-rollout-data 在预解析自动翻 skip_vllm + debug_train_only:vllm 参数不解析、
+#   placement 只留 actor 16 卡(.64 不需要加入)。注意 --resource-layout 与 debug-train-only
+#   互斥(arguments.py:1852 raise),故同时清 layout、NNODES 切 1;训练侧 env/offload/并行
+#   配置保持 hybrid 原样(offload_train=True,比独立回放脚本更贴近原 run)。
+#   本块必须位于各 env 消费点之前(POLICY_TRANSITION 参数组在 ~310 行按 env 生成)。
+if [ -n "${TRAIN_ONLY_DUMP:-}" ]; then
+   RESOURCE_LAYOUT=""
+   NNODES=1
+   ROLLOUT_NUM_GPUS=0    # 无 rollout 段;卡位闸门按 0 期望放行(见下方 gate 的 want_rollout 判断)
+   # 无引擎时 polar 权重边界无法证明(prepare_initial_policy 需要引擎 fanout),
+   # 关掉 transition 走普通 update_policy_version 路径(debug_train_only 下为 no-op)。
+   POLAR_POLICY_TRANSITION_ENABLED=0
+   ROLLOUT_ARGS+=(--load-debug-rollout-data "${TRAIN_ONLY_DUMP}")
+fi
+
 # Online MTP is opt-in so this shared launcher keeps its non-MTP baseline.
 # The sync MTP entrypoint sets FEAT_MTP=1 and FEAT_MTP_TRAIN=1; callers can
 # override the layer count or loss scale without reconstructing VIME_EXTRA_ARGS.
@@ -405,6 +421,7 @@ fi
 
 VLLM_ARGS=(
    --rollout-backend vllm
+   --vllm-logits-processors polar_thinking_budget:ThinkingBudgetLogitsProcessor
    --qwen-gdn-backend npu
    --model-name qwen3_5moeforconditionalgeneration
    --vllm-hf-overrides "${QWEN36_VLLM_HF_OVERRIDES}"
@@ -424,6 +441,10 @@ VLLM_ARGS=(
    --vllm-renderer-num-workers 4
    --vllm-mm-processor-cache-gb 0
 )
+
+if [ "${FEAT_LANGUAGE_MODEL_ONLY:-0}" = "1" ]; then
+   VLLM_ARGS+=(--vllm-language-model-only)
+fi
 
 # Pass speculative decoding as a single JSON argument. Keep this opt-in so
 # non-MTP runs retain the existing vLLM configuration.
@@ -644,7 +665,8 @@ if layout is not None and getattr(layout, "rollout_has_share", False):
 else:
     if npu.get(actor_ip, 0) != want_actor:
         errs.append(f"训练节点 {actor_ip} NPU={npu.get(actor_ip, 0)},期望 {want_actor}")
-    if npu.get(rollout_ip, 0) != want_rollout:
+    # want_rollout=0(TRAIN_ONLY_DUMP 只训练模式)时跳过 rollout 卡位校验
+    if want_rollout and npu.get(rollout_ip, 0) != want_rollout:
         errs.append(f"rollout 节点 {rollout_ip} NPU={npu.get(rollout_ip, 0)},期望 {want_rollout}")
     if not errs:
         print(f"[gate] OK: actor {want_actor}卡@{actor_ip} + rollout {want_rollout}卡@{rollout_ip}")
