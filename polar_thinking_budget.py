@@ -35,6 +35,18 @@ class ThinkingBudgetLogitsProcessor(AdapterLogitsProcessor):
     def is_argmax_invariant(self):
         return False
 
+    def get_thinking_budget_forced_tokens(self, req_ids):
+        """Snapshot per-step forcing by request ID, before the batch can move.
+
+        Missing means legacy engine; None means observed, but not forced.
+        The scheduler verifies the sampled token before attributing a position.
+        """
+        return {
+            req_ids[index]: processor.func.forced_token_id
+            for index, processor in self.req_info.items()
+            if hasattr(processor.func, "forced_token_id")
+        }
+
     def new_req_logits_processor(self, params):
         if params.thinking_token_budget is None:
             return None
@@ -53,6 +65,8 @@ class ThinkingBudgetLogitsProcessor(AdapterLogitsProcessor):
 
         def apply(prompt_ids, output_ids, logits):
             nonlocal initialized, finished, seen_tokens
+            if hasattr(holder, "last_forced_token_ids"):
+                apply.forced_token_id = None
             if finished:
                 return logits
             # Match the serving parser: <tool_call> can implicitly end reasoning.
@@ -77,6 +91,8 @@ class ThinkingBudgetLogitsProcessor(AdapterLogitsProcessor):
                 initialized = True
             holder.update_state([output_ids], None)
             holder.apply_to_logits(logits.unsqueeze(0), False, None)
+            if hasattr(holder, "last_forced_token_ids"):
+                apply.forced_token_id = holder.last_forced_token_ids.get(0)
             return logits
 
         return apply
