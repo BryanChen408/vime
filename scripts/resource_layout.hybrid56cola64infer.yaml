@@ -1,25 +1,27 @@
-# 混合部署:.56 训推共卡 + .64 专用推理(同步 train.py 用)
+# 双机同步部署:.56 / .57 各 16 卡训推共用；文件名保留以兼容启动入口。
 #
-# 拓扑(混合更新器:本机 IPC + 跨机 HCCL,2026-08-21 起):
-#   .56  16 卡  训练(TP2×CP8);rollout 窗口承载 8 个 TP2 引擎(共卡分时,训练窗口 sleep)
-#   .64  12 卡  6 个 TP2 引擎,纯推理(needs_offload=False,常驻不 sleep)
-#   .64  0-3    polar 算子评测池(不进 Ray)
+# 拓扑:
+#   .56 / .57 共 32 张训练卡(TP1×PP4×CP8)，每机 8 个 TP2 推理引擎。
+#   所有推理引擎与训练共卡分时，训练窗口 sleep。
+#   .64 0-15 为 polar 算子评测池，不进入训练/推理 placement group。
 #
-# 权重同步(UpdateWeightFromTensor 混合模式,slime 同款):
-#   .56 共卡引擎走 NPU IPC 直传,不进 HCCL 域 → HCCL "同域不同卡" 约束天然规避,
-#   卡 0 可用(HCCL 域 = trainer + 12 个 .64 rank,与异步 PD 同构)。
+# 权重同步(UpdateWeightFromTensor):
+#   训练侧重组权重仍需集合通信；向本机共卡引擎交接走 NPU IPC。
+#   当前没有专用推理卡，不建立面向专用推理引擎的额外 HCCL 分发组。
 #   share 段拆 0-7 / 8-15 两条是为 TP2 配对不跨 HCCS 域(配对按列表顺序两两切分)。
 #
 # 顺序约定(代码强制):共卡段(share=actor)必须写在 rollout 列表最前。
 roles:
   actor:
     - {node: 80.48.5.56, devices: "0-15"}
+    - {node: 80.48.5.57, devices: "0-15"}
   rollout:
     - {node: 80.48.5.56, devices: "0-7", share: actor}     # 4 台共卡引擎(HCCS 域 A)
     - {node: 80.48.5.56, devices: "8-15", share: actor}    # 4 台共卡引擎(HCCS 域 B)
-    - {node: 80.48.5.64, devices: "8-15"}
+    - {node: 80.48.5.57, devices: "0-7", share: actor}
+    - {node: 80.48.5.57, devices: "8-15", share: actor}
   polar_reserved:
-    - {node: 80.48.5.64, devices: "0-7"}
+    - {node: 80.48.5.64, devices: "0-15"}
 rollout:
-  num_gpus_per_engine: 2                 # 14 个 TP2 引擎(8 共卡驻留 8×70G=560G + 6 专用)
-  # vllm_dp_size: 14                   # 仅 FEAT_DP_EXTERNAL_LB=1 时需要 == 引擎数
+  num_gpus_per_engine: 2                 # 16 个 TP2 引擎，全部共卡
+  # vllm_dp_size: 16                   # 仅 FEAT_DP_EXTERNAL_LB=1 时需要 == 引擎数

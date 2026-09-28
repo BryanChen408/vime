@@ -73,6 +73,8 @@ def _is_moe_config(hf_config):
 def validate_args(args):
     """Run megatron's own validate_args plus vime-specific megatron validations."""
 
+    # Resource layout resolution can override the actor counts after parsing.
+    args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
     _megatron_validate_args(args)
     _validate_yarn_consistency(args)
 

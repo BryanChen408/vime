@@ -421,7 +421,6 @@ fi
 
 VLLM_ARGS=(
    --rollout-backend vllm
-   --vllm-logits-processors polar_thinking_budget:ThinkingBudgetLogitsProcessor
    --qwen-gdn-backend npu
    --model-name qwen3_5moeforconditionalgeneration
    --vllm-hf-overrides "${QWEN36_VLLM_HF_OVERRIDES}"
@@ -539,7 +538,13 @@ ADDCFG_PARTS=()
 # [vime 2026-07-15 EXPERIMENTAL] FEAT_TRAIN_EXPANDABLE=1:把 expandable_segments forward 进训练 actor
 #   (ray actor 不继承父 env,必须经 --train-env-vars)。这是 OOM 所在的 88 训练侧,不碰 vLLM/CaMem/assert。
 #   默认 0 = 不变。与 vLLM 侧的 VIME_VLLM_KEEP_EXPANDABLE 独立。
-[ "${FEAT_TRAIN_EXPANDABLE:-0}" = "1" ] && PERF_ARGS+=(--train-env-vars "{\"PYTORCH_NPU_ALLOC_CONF\":\"${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}\"}")
+if [ "${FEAT_TRAIN_EXPANDABLE:-0}" = "1" ]; then
+   # train_env_vars JSON 合并注入(argparse 后者覆盖,--train-env-vars 只能传一次;
+   # QWEN36_CP_MODE=gather_dup 时顺带转发 GDN 的 CP 模式,用于 A/B 归因实验)
+   _QWEN36_CP_ENV=""
+   [ "${QWEN36_CP_MODE:-}" = "gather_dup" ] && _QWEN36_CP_ENV=",\"QWEN36_CP_MODE\":\"gather_dup\""
+   PERF_ARGS+=(--train-env-vars "{\"PYTORCH_NPU_ALLOC_CONF\":\"${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}\"${_QWEN36_CP_ENV}}")
+fi
 # [vime 2026-07-15 B] FEAT_OPT2=1:对齐 slime 开 opt-level 2 + moe-permute-fusion(NPU 融合算子省 unfused
 #   MoE permute 的中间张量 + workspace)。opt-level 值在上面数组处按 FEAT_OPT2 切;此处补 --moe-permute-fusion。
 #   前置已验:torch_npu 2.10.0 有 npu_moe_token_permute_with_routing_map。须验:model init 不崩 + token-faith + GDN。
@@ -557,13 +562,18 @@ ADDCFG_PARTS=()
 #   落盘:${TENSORBOARD_DIR:-outputs/profile}/<target>_step<id>_rank<N>/.../*_ascend_pt,离线 analyse。
 if [ "${PROFILE_TRAIN:-0}" = "1" ]; then
    MISC_ARGS+=(--use-pytorch-profiler --profile-target "${PROFILE_TARGET:-train_overall}"
-               --profile-step-start "${PROFILE_STEP_START:-2}" --profile-step-end "${PROFILE_STEP_END:-4}")
-   echo "[profile-train] ON target=${PROFILE_TARGET:-train_overall} steps=(${PROFILE_STEP_START:-2},${PROFILE_STEP_END:-4}]" >&2
+               --profile-step-start "${PROFILE_STEP_START:-2}" --profile-step-end "${PROFILE_STEP_END:-4}"
+               --profile-train-step "${PROFILE_TRAIN_STEP:-1}")
+   echo "[profile-train] ON target=${PROFILE_TARGET:-train_overall} steps=[${PROFILE_STEP_START:-2},${PROFILE_STEP_END:-4})" >&2
 fi
 # PROFILE_OP=1:rollout(vLLM)侧算子级采集,经 --vllm-profiler-config 转发给 vllm serve。
-#   ※ 引擎在 140:140 的 raylet env 也要 PROFILE_OP=1(给 VLLM_RPC_TIMEOUT),所以 worker 脚本里同样设。
+#   启用时引擎子进程会补 VLLM_RPC_TIMEOUT,无需修改远端 raylet 环境。
 #   max_iterations(默认 20)个 engine step 后自动停并落盘到 PROFILE_DIR。
 if [ "${PROFILE_OP:-0}" = "1" ]; then
+   MISC_ARGS+=(--profile-rollout)
+   if [ "${PROFILE_TRAIN:-0}" != "1" ]; then
+      MISC_ARGS+=(--profile-step-start "${PROFILE_STEP_START:-2}" --profile-step-end "${PROFILE_STEP_END:-4}")
+   fi
    export VLLM_RPC_TIMEOUT="${VLLM_RPC_TIMEOUT:-1800000}"
    PROFILE_DIR="${PROFILE_DIR:-/home/docker/logs/opprof/$(date +%Y%m%d-%H%M%S)}"
    mkdir -p "${PROFILE_DIR}"
