@@ -10,6 +10,8 @@ Panels:
   - grad_norm, loss (pg_loss), entropy  (per train step)
   - context sequence length (response_len mean/max), rollout_time, staleness
   - NPU load (per-card AICore% + HBM used/total), host CPU memory
+  - local vLLM engines (via :5000 monitor) + remote-node engine load parsed
+    from the training log's VLLMEngine stats lines (e.g. .57)
   - sglang prefill/decode (running-req, token usage, throughput, queue)
   - operator solve status (session COMPLETED/TIMEOUT/ERROR/running, current op, mean turns)
 
@@ -64,6 +66,17 @@ TRAIN_PROCESS_PATTERN = r"(^|[ /])train(_async)?\.py( |$)"
 # named phase timers: "Timer <name> start" / "Timer <name> end (elapsed: Ns)"
 TIMER_RE = re.compile(
     r"timer\.py:\d+ - Timer (\w+) (start|end)(?:.*?elapsed:\s*([\d.]+))?")
+# vLLM 引擎统计行(每台 engine 活跃时 ~10s 一条;共卡引擎在训练窗口 sleep 时停更)。
+# Ray 只给跨机 actor 的输出加 "ip=" 标签;本机引擎没有 ip,刻意不收 —— 本机由
+# :5000 monitor 覆盖(字段更全),这里只补远端节点(如 .57)的引擎负载。
+VLLM_STATS_RE = re.compile(
+    r"\(VLLMEngine pid=(\d+), ip=([\d.]+)\).*?"
+    r"Engine \d+: Avg prompt throughput: ([\d.]+) tokens/s, "
+    r"Avg generation throughput: ([\d.]+) tokens/s, "
+    r"Running: (\d+) reqs, Waiting: (\d+) reqs, "
+    r"GPU KV cache usage: ([\d.]+)%, Prefix cache hit rate: ([\d.]+)%")
+# vLLM 行自带时间戳 "INFO 09-22 14:52:38"(MM-DD,无年份;只用于算数据年龄)
+VLLM_LINE_TS_RE = re.compile(r"INFO (\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})")
 # held-out eval line: "rollout.py:1288 - eval <rollout_id>: {'eval/<ds>': <reward>, ...}"
 EVAL_RE = re.compile(r"rollout\.py:\d+ - eval (\d+): (\{.*\})\s*$")
 EVAL_KV_RE = re.compile(r"'(eval/[^']+)':\s*([-\d.eE+]+)")
@@ -78,6 +91,7 @@ STATE = {
     "train": {},      # step -> metrics dict
     "eval": {},       # rollout_id -> held-out eval/* metrics dict
     "sglang": {},     # latest decode/prefill snapshot
+    "vllm_log": {},   # remote ip -> engine pid -> latest VLLMEngine stats (from log)
     "op_cache": {"ts": 0.0, "data": {}},
     "opsrun_cache": {"ts": 0.0, "data": {}},  # cumulative operators/samples run
     "solved_cache": {"ts": 0.0, "data": {}},  # solved (evaluation.success) vs total
@@ -168,6 +182,21 @@ def latest_polar_run():
     return max(dirs, key=os.path.getmtime) if dirs else None
 
 
+def _vllm_line_epoch(line):
+    """Parse vLLM's own 'INFO MM-DD HH:MM:SS' timestamp (yearless → current
+    year; only used for data-age display, so a year-boundary slip is harmless)."""
+    m = VLLM_LINE_TS_RE.search(line)
+    if not m:
+        return 0.0
+    try:
+        now = time.localtime()
+        return time.mktime((now.tm_year, int(m.group(1)), int(m.group(2)),
+                            int(m.group(3)), int(m.group(4)), int(m.group(5)),
+                            0, 0, -1))
+    except (ValueError, OverflowError):
+        return 0.0
+
+
 def _training_pids():
     try:
         out = subprocess.run(["pgrep", "-f", TRAIN_PROCESS_PATTERN],
@@ -230,7 +259,7 @@ def update_log():
         # a curve carrying the dead run's history makes the trough comparison
         # (leak vs spike) read against the wrong baseline.
         STATE.update(log_path=path, offset=0, rollouts={}, data={}, train={},
-                     eval={}, sglang={}, host_hist=[], host_peak=0.0,
+                     eval={}, sglang={}, vllm_log={}, host_hist=[], host_peak=0.0,
                      integrity_rejects=0)
         STATE["phase"] = {"open": {}, "sglang_ts": 0.0, "latest_ts": 0.0,
                           "elapsed": {}, "round_ts": []}
@@ -331,6 +360,23 @@ def update_log():
             if ep:
                 STATE["phase"]["sglang_ts"] = ep
                 STATE["phase"]["latest_ts"] = max(STATE["phase"]["latest_ts"], ep)
+            continue
+        m = VLLM_STATS_RE.search(line)
+        if m:
+            # 远端引擎负载(日志口径):同 pid 覆盖写,只留最新快照。
+            # 注:Ray 会把内容相同的行折叠成 "[repeated Nx across cluster]",
+            # 可见行的时间戳是首次出现时刻,年龄最多滞后一个去重窗口。
+            ip, pid = m.group(2), m.group(1)
+            STATE["vllm_log"].setdefault(ip, {})[pid] = {
+                "pid": pid,
+                "prompt_tps": float(m.group(3)),
+                "gen_tps": float(m.group(4)),
+                "running": int(m.group(5)),
+                "waiting": int(m.group(6)),
+                "kv": float(m.group(7)) / 100.0,
+                "hit": float(m.group(8)) / 100.0,
+                "ts": _vllm_line_epoch(line) or time.time(),
+            }
             continue
         m = TIMER_RE.search(line)
         if m:
@@ -1253,6 +1299,38 @@ def eval_operator_status():
 
 
 # --------------------------- payload ------------------------------
+def vllm_log_block():
+    """Per-remote-node engine load parsed from the training log (VLLMEngine
+    stats lines). Complements the local :5000 monitor, which only sees engines
+    on the dashboard host. Ages are computed server-side so browser clock /
+    timezone can never corrupt them."""
+    now = time.time()
+    out = {}
+    for ip, engines in STATE["vllm_log"].items():
+        rows = []
+        for pid in sorted(engines, key=int):
+            r = dict(engines[pid])
+            r["age"] = round(max(0.0, now - r["ts"]), 1) if r["ts"] else None
+            rows.append(r)
+        if not rows:
+            continue
+        n = len(rows)
+        out[ip] = {
+            "engines": rows,
+            "agg": {
+                "prompt_tps": round(sum(r["prompt_tps"] for r in rows), 1),
+                "gen_tps": round(sum(r["gen_tps"] for r in rows), 1),
+                "running": sum(r["running"] for r in rows),
+                "waiting": sum(r["waiting"] for r in rows),
+                "kv": round(sum(r["kv"] for r in rows) / n, 4),
+                "hit": round(sum(r["hit"] for r in rows) / n, 4),
+                "age": min((r["age"] for r in rows if r["age"] is not None),
+                           default=None),
+            },
+        }
+    return out
+
+
 def build_metrics():
     r = STATE["rollouts"]
     cur_step = max(r) if r else None
@@ -1277,6 +1355,7 @@ def build_metrics():
         "npu_status": npu_state,
         "peer": peer_metrics(),
         "local_vllm": local_vllm_metrics(),
+        "vllm_log": vllm_log_block(),
         "host": host_mem(),
         "sglang": STATE.get("sglang", {}),
         "operators": operator_status(),
@@ -1584,9 +1663,10 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
 <section class=sec id=sec-sys style="--sa:#ff9f0a">
   <div class=sechead><span class=secbadge>系统资源</span></div>
   <div class=grid>
-    <div class="card resource-wide"><h2>🖥️ NPU load (AICore% / HBM%) · 本机 + Rollout</h2>
-      <div class=cachelegend>每个推理引擎同时显示：KV=当前缓存块占用率；Prefix命中=KV cache 前缀复用率。</div>
-      <div id=npu_cluster class=nodegrid></div>
+    <div class=card><h2>🖥️ NPU load (AICore% / HBM%)</h2><div id=npu_cluster class=nodegrid></div></div>
+    <div class=card><h2>⚡ 推理引擎负载 · 按机器 IP 分组</h2>
+      <div class=cachelegend>每个推理引擎同时显示：KV=当前缓存块占用率；Prefix命中=KV cache 前缀复用率。本机=monitor 口径(带端口)；远端=训练日志口径(按 pid，~10s/条，训练窗口 sleep 时定格)。</div>
+      <div id=engine_cluster class=nodegrid></div>
     </div>
     <div class=card><h2>🧠 Host CPU memory · 训练阶段</h2><div id=host></div>
         <canvas id=c_hostmem style="height:140px;margin-top:8px" title="波谷逐轮抬升=泄漏;回到同一基线=尖峰"></canvas>
@@ -1784,20 +1864,40 @@ async function tick(){
  }).join('')||'<div class=muted>尚未发现推理引擎</div>';
  const statusAge=s=>(s&&s.stale)?` · <span style="color:#ff9f0a">NPU数据 ${s.age??'—'}s 前</span>`:'';
  const lv=m.local_vllm||{},ld=lv.data||{},lc=ld.combined||{},lns=m.npu_status||{};
- const localMeta=lv.ok
+ const pr=m.peer||{};
+ // ── NPU 卡:本机 +(peer exporter 在线时的)远端 NPU ──
+ const npuPanels=[`<div class=nodepanel><div class=nodehead><b>本机 · Actor / Rollout 共卡</b><span class=muted>${(m.npu||[]).length} 卡${statusAge(lns)}</span></div>${renderNpus(m.npu)}</div>`];
+ if(pr.ok){
+   const d=pr.data||{},pn=d.npu||[];
+   if(pn.length)npuPanels.push(`<div class=nodepanel><div class=nodehead><b>远端 · ${d.host||'peer'}</b><span class=muted>${pn.length} 卡${pr.stale?` · 数据 ${pr.age}s 前`:''}${statusAge(d.npu_status||{})}</span></div>${renderNpus(pn)}</div>`);
+ }
+ $('npu_cluster').innerHTML=npuPanels.join('');
+ // ── 引擎卡:按机器 IP 分组(本机=monitor 口径带端口;远端=日志口径按 pid)──
+ const engPanels=[];
+ const localEngMeta=lv.ok
    ?`${ld.engines_alive||0}/${ld.engines_total||0} engines · ${fmt(lc.throughput,1)} tok/s · 运行/排队 ${lc.running||0}/${lc.waiting||0}${lv.stale?` · 数据 ${lv.age}s 前`:''}`
    :`引擎聚合器离线(${lv.err||'未配置'})`;
- const localPanel=`<div class=nodepanel><div class=nodehead><b>本机 · Actor / Rollout 共卡</b><span class=muted>${localMeta}${statusAge(lns)}</span></div>${renderNpus(m.npu)}<div class=enghead>本机 vLLM · KV / Prefix cache</div>${renderEngines(ld.engines,'local')}</div>`;
- const pr=m.peer||{};
- let peerPanel;
- if(!pr.ok){
-   peerPanel=`<div class=nodepanel><div class=nodehead><b>远端 · Rollout</b><span class=muted>exporter 离线(${pr.err||'未配置'})</span></div><div class=muted>等待远端 NPU / vLLM 指标</div></div>`;
- }else{
-   const d=pr.data||{},mem=d.mem||{},cpu=d.cpu_pct==null?'—':d.cpu_pct+'%',pns=d.npu_status||{};
-   const peerMeta=`host ${d.host||'peer'} · CPU ${cpu} · 内存 ${mem.used_gb??'—'}/${mem.total_gb??'—'}GB${pr.stale?` · 数据 ${pr.age}s 前`:''}${statusAge(pns)}`;
-   peerPanel=`<div class=nodepanel><div class=nodehead><b>远端 · Rollout</b><span class=muted>${peerMeta}</span></div>${renderNpus(d.npu)}<div class=enghead>远端 vLLM · KV / Prefix cache</div>${renderEngines(d.engines,'peer')}</div>`;
+ const lip=String((((ld.engines||[])[0]||{}).key)||'').split(':')[0]||'本机';
+ engPanels.push(`<div class=nodepanel><div class=nodehead><b>${lip} · 本机(monitor)</b><span class=muted>${localEngMeta}</span></div>${renderEngines(ld.engines,'local')}</div>`);
+ // 日志口径的远端引擎负载:训练日志里带 ip= 的 VLLMEngine 统计行(~10s/条,
+ // Ray 去重可能再滞后一档)。共卡引擎在训练窗口 sleep → 数据定格,用年龄标色。
+ Object.entries(m.vllm_log||{}).forEach(([ip,g])=>{
+   const es=(g&&g.engines)||[],a=(g&&g.agg)||{};
+   const rows=es.map(e=>{
+     // vLLM 10s/条 + Ray 相同行去重(实测可滞后 ~140s),阈值放宽到 180s;
+     // 超过才视为真定格(训练窗口 sleep / 引擎异常)。
+     const fresh=e.age!=null&&e.age<=180;
+     return `<div class="row engine-row" title="prompt ${fmt(e.prompt_tps,1)} tok/s · 日志时间戳 ${Math.round(e.age||0)}s 前(相同行被 Ray 去重时会滞后)"><span><span class="dot ${fresh?'on':'off'}"></span><b>eng pid ${e.pid}</b></span><span class=muted>${fmt(e.gen_tps,1)} tok/s · KV <b>${cachePct(e.kv)}</b> · Prefix命中 <b>${cachePct(e.hit)}</b> · 运行/排队 ${e.running||0}/${e.waiting||0}</span></div>`;
+   }).join('')||'<div class=muted>日志中暂无该节点的引擎统计行</div>';
+   const meta=`${es.length} engines · Σ ${fmt(a.gen_tps,1)} tok/s · 运行/排队 ${a.running||0}/${a.waiting||0} · 均值 KV ${cachePct(a.kv)}`;
+   engPanels.push(`<div class=nodepanel><div class=nodehead><b>${ip} · 远端(日志)</b><span class=muted>${meta}</span></div>${rows}</div>`);
+ });
+ // peer exporter 在线时,其引擎作为追加组(exporter 口径,带 TTFT/TPOT)
+ if(pr.ok&&(((pr.data||{}).engines)||[]).length){
+   const d=pr.data;
+   engPanels.push(`<div class=nodepanel><div class=nodehead><b>${d.host||'peer'} · exporter</b><span class=muted>${d.engines.length} engines${pr.stale?` · 数据 ${pr.age}s 前`:''}</span></div>${renderEngines(d.engines,'peer')}</div>`);
  }
- $('npu_cluster').innerHTML=localPanel+peerPanel;
+ $('engine_cluster').innerHTML=engPanels.join('');
  // host
  const ph=m.phase||{};
  const pbadge=(on,txt,col)=>on?`<span class=tag style="background:${col}22;color:${col};margin-right:4px">${txt}</span>`:'';
