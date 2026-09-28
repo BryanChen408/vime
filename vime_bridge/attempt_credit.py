@@ -57,6 +57,13 @@ def enabled() -> bool:
     return os.environ.get("POLAR_ATTEMPT_CREDIT", "1").lower() not in ("0", "false", "no", "off")
 
 
+def outcome_only(sample: Any) -> bool:
+    """Banded operator rewards already include bounded stage progress."""
+    polar = (getattr(sample, "metadata", None) or {}).get("polar") or {}
+    evaluation = (polar.get("trajectory_metadata") or {}).get("evaluation") or {}
+    return evaluation.get("reward_scheme") == "correctness_banded"
+
+
 def _gamma() -> float:
     try:
         return float(os.environ.get("POLAR_ATTEMPT_GAMMA", "0.4"))
@@ -154,7 +161,10 @@ def build_batch(
 
     gamma = _gamma()
     w = _w_process()
-    excluded_keys = excluded_keys or set()
+    if w == 0:
+        return [None] * n
+    excluded_keys = set(excluded_keys or ())
+    excluded_keys.update(key_by_sample[i] for i, sample in enumerate(samples) if outcome_only(sample))
 
     spans_by_sample: list[list[tuple[int, int, int, float | None]]] = [
         attempt_spans(s) for s in samples

@@ -45,6 +45,18 @@ def post_process_rewards(
 ) -> tuple[list[float], list[float]]:
     """Slime reward-post-process hook. Returns (raw_rewards, rewards)."""
     raw_rewards = [float(sample.get_reward_value(args)) for sample in samples]
+    banded = [attempt_credit.outcome_only(sample) for sample in samples]
+    for sample in samples:
+        # Reprocessing/disabled attempt must not leave an old additive term behind.
+        if getattr(sample, "train_metadata", None):
+            sample.train_metadata.pop("attempt_advantage", None)
+    if any(banded) and (not getattr(args, "rewards_normalization", True)
+                       or getattr(args, "advantage_estimator", None)
+                       not in ("grpo", "gspo", "reinforce_plus_plus_baseline")):
+        raise ValueError("correctness_banded reward requires group-centered advantages")
+    if any(banded) and (getattr(args, "normalize_advantages", False)
+                       or getattr(args, "use_opd", False)):
+        raise ValueError("correctness_banded sign guarantee requires no extra advantage whitening/OPD")
 
     if not getattr(args, "rewards_normalization", True):
         return raw_rewards, list(raw_rewards)
@@ -78,7 +90,14 @@ def post_process_rewards(
             traj_failed[key] = True
 
     normalized: dict[tuple[int, int], float] = {}
+    banded_keys = {key_by_sample[i] for i, is_banded in enumerate(banded) if is_banded}
     for keys in group_keys.values():
+        valid_keys = [k for k in keys if not traj_failed[k]]
+        if any(k in banded_keys for k in valid_keys):
+            if len(valid_keys) > 8:
+                raise ValueError("correctness_banded sign guarantee requires at most 8 valid trajectories")
+            if not all(k in banded_keys for k in valid_keys):
+                raise ValueError("mixed reward schemes in one group; start a new rollout run")
         valid_mask = torch.tensor([not traj_failed[k] for k in keys], dtype=torch.bool)
         if not bool(valid_mask.any()):
             # All trajectories in this group failed — no signal available.
