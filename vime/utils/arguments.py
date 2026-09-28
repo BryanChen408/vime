@@ -1272,10 +1272,15 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=None,
             )
+            parser.add_argument("--profile-train-step", type=int, default=1,
+                                help="One-based optimizer update within each selected rollout (train_step target).")
+            parser.add_argument("--profile-rollout", action="store_true",
+                                help="Start/stop native vLLM profiling in the selected rollout interval.")
             parser.add_argument(
                 "--profile-target",
                 type=str,
                 choices=[
+                    "train_step",         # 单次 optimizer update
                     "train_overall",      # 整个 train 步
                     "train_actor",        # actor 前向+反向更新
                     "train_log_probs",    # 旧别名:全部 log_prob 阶段(ref/teacher/actor 三个的集合)

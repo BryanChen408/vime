@@ -1,5 +1,36 @@
 # 昇腾算子级 Profiling(Ascend PyTorch Profiler)
 
+## 同步混合部署：最小边界修复
+
+保留原 `PROFILE_TRAIN`、`PROFILE_OP`、`PROFILE_TARGET`、`PROFILE_STEP_START/END`、
+`PROFILE_LEVEL`、`PROFILE_RANKS`、`PROFILE_CONTENTS`、`TENSORBOARD_DIR` 配置。
+不再使用 `--profiling-config` 或自定义 vLLM worker。
+
+只采第 2 轮 rollout 后的第 1 次 optimizer update：
+
+```bash
+PROFILE_TRAIN=1 PROFILE_OP=0 PROFILE_TARGET=train_step \
+PROFILE_STEP_START=2 PROFILE_STEP_END=3 PROFILE_TRAIN_STEP=1 \
+PROFILE_RANKS=0 PROFILE_LEVEL=level1 \
+bash scripts/start_sync_hybrid.sh
+```
+
+`PROFILE_TRAIN_STEP` 是新增的可选项，默认 1，表示轮内一基 optimizer update 编号；
+包含该更新的全部梯度累积 microbatch。区间始终为一基 `[START, END)`。
+`train_actor` 仍采本轮所有更新；`train_overall` 还包含 actor/ref log-prob 前向。
+采集前后同步本进程设备任务，异常退出时停止。不允许父阶段与子阶段嵌套采集。
+
+`PROFILE_OP=1` 使用原生 vLLM profiler，在所选 rollout 轮次内自动 start/stop；
+默认采全部 rollout 引擎，`PROFILE_MAX_ITERS` 保留原生语义。
+训练与推理分别由 `PROFILE_TRAIN`、`PROFILE_OP` 控制。
+训练支持 `PROFILE_LEVEL=level_none/level0/level1/level2`；本地原生 vLLM-Ascend
+仍固定 Level1，不增加自定义 worker。逐请求 response-token 筛选未实现。
+
+关闭两个开关时不增加设备同步、采集 RPC、worker 替换或采集环境变量透传。
+原有 memory-history 的开关和 rank 默认值保留。原生推理 trace 的真实设备边界仍需 NPU 验收。
+以下历史章节的 schedule、编号与限制说明，以本节及当前源码为准。
+
+
 > 面向 **NPU** 推理引擎内部的**算子/内核级**性能采集,补端到端遥测(卡负载/逐请求耗时)之外的细节:
 > 哪些算子最耗时、prefill/decode 内部构成、调度 step 时间。
 > 全程走**昇腾原生**工具(`torch_npu.profiler` → `ascend_pt` → `analyse`/MindStudio),不涉及 CUDA。

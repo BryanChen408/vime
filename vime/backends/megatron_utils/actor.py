@@ -627,6 +627,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         data_iterator,
                         num_microbatches,
                         global_batch_sizes,
+                        profiler=self.prof if self.args.use_pytorch_profiler else None,
                     )
 
             self.prof.step(rollout_id=rollout_id)

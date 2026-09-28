@@ -27,6 +27,13 @@ class TrainProfiler:
         self.args = args
         self._enabled = bool(args.use_pytorch_profiler)
         self._targets = set(args.profile_target) if self._enabled else set()
+        if self._enabled:
+            if "train_overall" in self._targets and len(self._targets) > 1:
+                raise ValueError("Select train_overall alone; nested NPU profilers are unsupported")
+            if {"train_actor", "train_step"} <= self._targets:
+                raise ValueError("Select train_actor or train_step, not both")
+            if getattr(args, "profile_train_step", 1) < 1:
+                raise ValueError("profile_train_step must be >= 1")
         # 用户语义:PROFILE_STEP_START=N → 采第 N 个 train 步(1-based)。
         # rollout_id 是 0-based(第一轮 id=0)→ 命中区间 [START-1, END-1)。
         self._step_lo = args.profile_step_start - 1
@@ -61,9 +68,9 @@ class TrainProfiler:
         return "train_log_probs" in self._targets and name.endswith("_log_probs")
 
     @contextmanager
-    def stage(self, name: str, rollout_id: int = None):
+    def stage(self, name: str, rollout_id: int = None, step_id: int = None):
         try:
-            with self._stage(name, rollout_id):
+            with self._stage(name, rollout_id, step_id):
                 yield
         except Exception:
             # The innermost failing stage dumps first, without a distributed barrier.
@@ -84,17 +91,24 @@ class TrainProfiler:
             raise
 
     @contextmanager
-    def _stage(self, name: str, rollout_id: int = None):
+    def _stage(self, name: str, rollout_id: int = None, step_id: int = None):
         """包一个阶段/整步。命中:进入时新建 profiler 并 start,退出时 step+stop 落盘。"""
         if not self._want(name, rollout_id):
             yield
             return
+        if name == "train_step":
+            if step_id != getattr(self.args, "profile_train_step", 1) - 1:
+                yield
+                return
+            name = f"train_step_{step_id + 1}"
+        _synchronize_profile_device()
         prof = _create_torch_profiler(self.args, name=name, rollout_id=rollout_id)
         prof.start()
         try:
             yield
         finally:
             try:
+                _synchronize_profile_device()
                 prof.step()
             finally:
                 prof.stop()
@@ -127,6 +141,14 @@ def _profile_simple_loop(iterator, args, name):
         torch_profiler.step()
 
 
+def _synchronize_profile_device():
+    # Only called inside an enabled, selected profiling window.
+    if is_npu():
+        torch.npu.synchronize()
+    elif torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 def _create_torch_profiler(args, name, rollout_id=None):
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
     trace_dir = (
@@ -146,8 +168,13 @@ def _create_torch_profiler(args, name, rollout_id=None):
             "level1": torch_npu.profiler.ProfilerLevel.Level1,
             "level2": torch_npu.profiler.ProfilerLevel.Level2,
         }
-        _level = _levels.get(os.environ.get("PROFILE_LEVEL", "level1").lower(),
-                             torch_npu.profiler.ProfilerLevel.Level1)
+        level_name = os.environ.get("PROFILE_LEVEL", "level1").lower()
+        if level_name == "level_none":
+            _level = torch_npu.profiler.ProfilerLevel.Level_none
+        elif level_name in _levels:
+            _level = _levels[level_name]
+        else:
+            raise ValueError(f"Invalid PROFILE_LEVEL: {level_name}")
         _exp = dict(
             profiler_level=_level,
             export_type=torch_npu.profiler.ExportType.Db,

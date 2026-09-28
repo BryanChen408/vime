@@ -462,6 +462,8 @@ def build_vllm_subprocess_env(server_args: dict[str, Any]) -> dict[str, str]:
     else:
         env["CUDA_VISIBLE_DEVICES"] = server_args["visible_devices"]
     env.setdefault("VLLM_SERVER_DEV_MODE", "1")
+    if getattr(args, "profile_rollout", False):
+        env.setdefault("VLLM_RPC_TIMEOUT", "1800000")
     if getattr(args, "vllm_enable_deterministic_inference", False):
         env["VLLM_BATCH_INVARIANT"] = "1"
     if getattr(args, "vllm_allow_long_max_model_len", False):
@@ -1278,7 +1280,7 @@ class VLLMEngine(RayActor):
             )
         ):
             logger.warning("vLLM start_profile: extra kwargs may be ignored by server; see vLLM profiling docs.")
-        response = requests.post(f"{self._http_base()}/start_profile", json={}, timeout=30)
+        response = requests.post(f"{self._http_base()}/start_profile", json={}, timeout=1800)
         response.raise_for_status()
         return response
 
@@ -1286,7 +1288,7 @@ class VLLMEngine(RayActor):
         """POST ``/stop_profile`` to stop an active server-side profile."""
         if self.node_rank != 0:
             return None
-        response = requests.post(f"{self._http_base()}/stop_profile", json={}, timeout=30)
+        response = requests.post(f"{self._http_base()}/stop_profile", json={}, timeout=1800)
         response.raise_for_status()
         return response
 

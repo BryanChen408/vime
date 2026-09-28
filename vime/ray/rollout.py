@@ -5,6 +5,7 @@ import logging
 import multiprocessing
 import random
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -582,13 +583,41 @@ class RolloutManager:
         assert self.args.rollout_global_dataset
         return len(self.data_source) // self.args.rollout_batch_size
 
+    @contextmanager
+    def _profile_rollout(self, rollout_id):
+        if not (self.args.profile_step_start - 1 <= rollout_id < self.args.profile_step_end - 1):
+            yield
+            return
+        started = []
+        failed = False
+        try:
+            for engine in self.rollout_engines:
+                started.append(engine)  # A lost start acknowledgement still needs cleanup.
+                ray.get(engine.start_profile.remote())
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            errors = []
+            for engine in started:
+                try:
+                    ray.get(engine.stop_profile.remote())
+                except Exception as exc:
+                    errors.append(exc)
+                    logger.exception("Failed to stop rollout profiler")
+            if errors and not failed:
+                raise RuntimeError("Rollout profiler did not stop cleanly") from errors[0]
+
     def generate(self, rollout_id):
         start_time = time.time()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
         if self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
             self._try_ci_fault_injection()
-        data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+        capture = getattr(self.args, "profile_rollout", False) and not self.args.load_debug_rollout_data
+        with self._profile_rollout(rollout_id) if capture else nullcontext():
+            data, metrics = self._get_rollout_data(rollout_id=rollout_id)
         self._save_debug_rollout_data(data, rollout_id=rollout_id, evaluation=False)
         _log_rollout_data(rollout_id, self.args, data, metrics, time.time() - start_time)
         if self.args.debug_rollout_only:

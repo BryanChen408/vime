@@ -5,6 +5,7 @@ import math
 import os
 from argparse import Namespace
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -759,6 +760,7 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     global_batch_sizes: Sequence[int],
+    profiler=None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -858,6 +860,9 @@ def train(
         pre_hook_enabled = False
 
     num_steps_per_rollout = len(num_microbatches)
+    if profiler is not None and profiler._want("train_step", rollout_id):
+        if getattr(args, "profile_train_step", 1) > num_steps_per_rollout:
+            raise ValueError("profile_train_step exceeds optimizer updates in this rollout")
     microbatch_pbar = tqdm(
         total=sum(num_microbatches),
         desc=f"{getattr(model[0], 'role', 'actor')} train",
@@ -871,18 +876,19 @@ def train(
     for step_id in range(num_steps_per_rollout):
 
         # Run training step.
-        loss_dict, grad_norm = train_one_step(
-            args,
-            rollout_id,
-            step_id,
-            data_iterator,
-            model,
-            optimizer,
-            opt_param_scheduler,
-            num_microbatches[step_id],
-            global_batch_sizes[step_id],
-            microbatch_pbar=microbatch_pbar,
-        )
+        with profiler.stage("train_step", rollout_id, step_id) if profiler is not None else nullcontext():
+            loss_dict, grad_norm = train_one_step(
+                args,
+                rollout_id,
+                step_id,
+                data_iterator,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_microbatches[step_id],
+                global_batch_sizes[step_id],
+                microbatch_pbar=microbatch_pbar,
+            )
 
         if step_id == 0:
             # Enable forward pre-hook after training step has successfully run. All subsequent

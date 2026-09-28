@@ -66,6 +66,11 @@ class RayTrainGroup:
             if _ev in os.environ:
                 env_vars[_ev] = os.environ[_ev]
 
+        if getattr(self.args, "use_pytorch_profiler", False):
+            for key in ("PROFILE_RANKS", "PROFILE_LEVEL", "PROFILE_CONTENTS", "PROFILE_EXCLUDE_COMM", "TENSORBOARD_DIR"):
+                if key in os.environ:
+                    env_vars.setdefault(key, os.environ[key])
+
         if self.args.offload_train and self.args.train_backend == "megatron" and not is_npu():
             import torch_memory_saver
 
