@@ -206,3 +206,15 @@ output/
 core
 core.*
 core_*
+
+# Local training logs and accelerator crash artifacts
+/logs/
+/extra-info/data-dump/
+
+# Rebuildable operator dataset assets; retain usage docs and environment template
+/data/operator_tasks_merged_5case/op_tasks/
+/data/operator_tasks_merged_5case/operator_tasks.jsonl
+/data/operator_tasks_merged_5case/manifest.jsonl
+/data/operator_tasks_merged_5case/report.json
+/data/operator_tasks_merged_5case/validation*.json
+/data/operator_tasks_merged_5case.tar.gz
