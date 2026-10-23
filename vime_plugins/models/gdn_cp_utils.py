@@ -183,10 +183,10 @@ def tensor_a2a_cp2hp(
     split_sections: Optional[List[int]] = None,
     undo_attention_load_balancing: bool = True,
 ):
-    """CP→HP all-to-all(照新栈 gated_delta_net.tensor_a2a_cp2hp 逐行,底层走老栈 _all_to_all_cp2hp)。
+    """CP→HP all-to-all,各分段按目标 rank 合并打包,底层走 _all_to_all_cp2hp。
 
     输入 (seq_len, batch, head_dim);seq_dim 仅支持 0,head_dim 仅支持 -1/2。
-    split_sections!=None → 按 head_dim 分段、每段单独 a2a(段内不 undo)、再拼;最后整体 undo(若需要)。
+    split_sections!=None → 各段按目标 CP rank 切片后合并打包,只做一次 a2a;最后整体 undo(若需要)。
     """
     cp_size = cp_group.size()
     if cp_size == 1:
@@ -199,17 +199,15 @@ def tensor_a2a_cp2hp(
     assert tensor.dim() == 3, f"tensor_a2a_cp2hp only supports 3-d input tensor, but got {tensor.dim()=}"
 
     if split_sections is not None:
-        inputs = torch.split(tensor, split_sections, dim=head_dim)
-        outputs = []
-        for x in inputs:
-            x = tensor_a2a_cp2hp(
-                x, seq_dim=seq_dim, head_dim=head_dim, cp_group=cp_group,
-                undo_attention_load_balancing=False,
-            )
-            outputs.append(x)
-        tensor = torch.cat(outputs, dim=head_dim)
-    else:
-        tensor = _all_to_all_cp2hp(tensor, cp_group)
+        # Pack all sections per destination rank, then exchange them together.
+        # This avoids six consecutive collectives with separate narrow b/a buffers.
+        assert all(section % cp_size == 0 for section in split_sections)
+        seq_len, batch, _ = tensor.shape
+        parts = torch.split(tensor, split_sections, dim=head_dim)
+        tensor = torch.cat(
+            [part.reshape(seq_len, batch, cp_size, -1) for part in parts], dim=-1
+        ).reshape(seq_len, batch, -1)
+    tensor = _all_to_all_cp2hp(tensor, cp_group)
 
     if undo_attention_load_balancing:
         tensor = _undo_attention_load_balancing(tensor, cp_size)
