@@ -197,6 +197,7 @@ class NPUTrainingStateOffloader:
         return restored_bytes
 
     def _drop_reconstructible_caches(self, model: Any) -> tuple[int, int, int, int]:
+        _clear_yarn_embedding_cache(model)
         model_tensors = _drop_model_forward_state(model)
         model_bytes = _unique_storage_bytes(model_tensors)
         model_tensor_count = len({id(tensor) for tensor in model_tensors})
@@ -262,6 +263,39 @@ class NPUTrainingStateOffloader:
             "onload_time_s": round(self._onload_time, 2),
             "is_offloaded": self._is_offloaded,
         }
+
+
+def _clear_yarn_embedding_cache(model: Any) -> None:
+    """Drop training-only YaRN results after backward, before rollout wakes.
+
+    Megatron's get_emb LRU holds up to 32 device tensors keyed by sequence
+    length/offset/self. These are deterministic intermediates, not model state;
+    the next training forward reconstructs them. The LRU is shared across
+    instances in this process, so clear each function only once. Do not import
+    Megatron here or clear arbitrary module caches.
+    """
+    seen: set[int] = set()
+    for module in _iter_model_modules(model):
+        if not any(
+            cls.__name__ == "YarnRotaryEmbedding"
+            and cls.__module__ == "megatron.core.models.common.embeddings.yarn_rotary_pos_embedding"
+            for cls in type(module).__mro__
+        ):
+            continue
+        get_emb = getattr(module, "get_emb", None)
+        cache = getattr(get_emb, "__func__", get_emb)
+        if id(cache) in seen:
+            continue
+        clear = getattr(cache, "cache_clear", None)
+        info = getattr(cache, "cache_info", None)
+        if not callable(clear) or not callable(info):
+            continue
+        seen.add(id(cache))
+        entries = info().currsize
+        clear()
+        # functools does not expose cached tensor sizes. The outer allocated-
+        # reclaimed probe measures the actual release; do not invent byte counts.
+        logger.info("NPU YaRN embedding cache cleared: %d entries; rebuild on next training forward", entries)
 
 
 def _drop_model_forward_state(model: Any) -> list[torch.Tensor]:

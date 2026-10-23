@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import gc
 import weakref
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -351,6 +352,50 @@ def test_actor_phase_order_and_shared_only_guard():
         wake_calls["self._weight_offloader.onload"][0]
         < wake_calls["self._training_state_offloader.onload"][0]
     )
+
+
+def test_yarn_cache_releases_storage_and_rebuilds_after_offload(monkeypatch, caplog):
+    _no_npu_cache(monkeypatch)
+
+    class YarnRotaryEmbedding(torch.nn.Module):
+        @lru_cache(maxsize=32)
+        def get_emb(self, length, offset=0):
+            return torch.arange(offset, offset + length, dtype=torch.float32), 1.0
+
+    YarnRotaryEmbedding.__module__ = "megatron.core.models.common.embeddings.yarn_rotary_pos_embedding"
+
+    class DerivedYarn(YarnRotaryEmbedding):
+        pass
+
+    class UnrelatedEmbedding(torch.nn.Module):
+        @lru_cache(maxsize=32)
+        def get_emb(self, length):
+            return torch.ones(length)
+
+    first, second, unrelated = YarnRotaryEmbedding(), DerivedYarn(), UnrelatedEmbedding()
+    model = torch.nn.ModuleList([first, second, unrelated])
+    expected = first.get_emb(8, 2)[0].clone()
+    refs = [weakref.ref(first.get_emb(8, 2)[0]), weakref.ref(second.get_emb(16)[0])]
+    untouched = unrelated.get_emb(4)
+    optimizer = SimpleNamespace(state={})
+    offloader = NPUTrainingStateOffloader(global_memory_buffer_getter=lambda: None)
+
+    with caplog.at_level("INFO"):
+        offloader.offload(optimizer, model=model)
+
+    assert first.get_emb.cache_info().currsize == 0
+    assert all(ref() is None for ref in refs)
+    assert unrelated.get_emb(4) is untouched
+    assert sum("YaRN embedding cache cleared" in record.message for record in caplog.records) == 1
+    offloader.onload(optimizer)
+    rebuilt, scale = first.get_emb(8, 2)
+    assert torch.equal(rebuilt, expected)
+    assert scale == 1.0
+    assert first.get_emb(8, 2)[0] is rebuilt
+    del rebuilt
+    offloader.offload(optimizer, model=model)
+    assert first.get_emb.cache_info().currsize == 0
+    unrelated.get_emb.cache_clear()
 
 
 if __name__ == "__main__":
