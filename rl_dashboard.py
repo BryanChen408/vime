@@ -31,6 +31,7 @@ import ast
 import subprocess
 import argparse
 import threading
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -52,6 +53,7 @@ LOG_PAGE = 256 * 1024        # bytes fetched per scroll-up page
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PERF_RE = re.compile(r"rollout\.py:\d+ - perf (\d+): (\{.*\})\s*$")
+TRAIN_PERF_RE = re.compile(r"train_metric_utils\.py:\d+ - perf (\d+): (\{.*\})\s*$")
 STEP_RE = re.compile(r"model\.py:\d+ - step (\d+): (\{.*\})\s*$")
 # per-rollout training-data summary; carries the FULL per-session lengths
 DATA_RE = re.compile(r"data\.py:\d+ - rollout (\d+): (\{.*\})\s*$")
@@ -89,13 +91,13 @@ STATE = {
     "rollouts": {},   # step -> perf metrics dict (per-generation-call lengths)
     "data": {},       # step -> per-session length summary (total/response)
     "train": {},      # step -> metrics dict
+    "train_perf": {}, # rollout_id -> completed training durations
     "eval": {},       # rollout_id -> held-out eval/* metrics dict
     "sglang": {},     # latest decode/prefill snapshot
     "vllm_log": {},   # remote ip -> engine pid -> latest VLLMEngine stats (from log)
     "op_cache": {"ts": 0.0, "data": {}},
     "opsrun_cache": {"ts": 0.0, "data": {}},  # cumulative operators/samples run
     "solved_cache": {"ts": 0.0, "data": {}},  # solved (evaluation.success) vs total
-    "tps_cache": {"ts": 0.0, "data": {}},  # per-session decode tok/s distribution
     "evalop_cache": {"ts": 0.0, "data": {}},  # per-op eval verification status (latest eval round)
     "oprounds_cache": {"ts": 0.0, "data": {}},  # per-op per-round solve rate (ops run >=2 rounds)
     "evalset_cache": {"ts": 0.0, "data": 0},  # total ops in the eval set (dynamic denominator)
@@ -258,7 +260,7 @@ def update_log():
         # A new run: drop every per-run series. host_hist/host_peak included —
         # a curve carrying the dead run's history makes the trough comparison
         # (leak vs spike) read against the wrong baseline.
-        STATE.update(log_path=path, offset=0, rollouts={}, data={}, train={},
+        STATE.update(log_path=path, offset=0, rollouts={}, data={}, train={}, train_perf={},
                      eval={}, sglang={}, vllm_log={}, host_hist=[], host_peak=0.0,
                      integrity_rejects=0)
         STATE["phase"] = {"open": {}, "sglang_ts": 0.0, "latest_ts": 0.0,
@@ -294,6 +296,18 @@ def update_log():
                 STATE["rollouts"][int(m.group(1))] = d
             except Exception:
                 pass
+            continue
+        m = TRAIN_PERF_RE.search(line)
+        if m:
+            # Extract durations independently: other perf fields may contain nan.
+            rec = STATE["train_perf"].setdefault(int(m.group(1)), {})
+            for key in ("perf/actor_train_time", "perf/train_time"):
+                km = re.search(r"'" + re.escape(key) + r"':\s*([-\d.eE+]+)", m.group(2))
+                if km:
+                    try:
+                        rec[key] = float(km.group(1))
+                    except ValueError:
+                        pass
             continue
         m = DATA_RE.search(line)
         if m:
@@ -477,6 +491,8 @@ def rollout_block():
     for name, k in keys.items():
         xs, ys = col(r, k)
         out[name] = {"x": xs, "y": ys}
+    xs, ys = col(STATE["train_perf"], "perf/actor_train_time")
+    out["actor_train_time"] = {"x": xs, "y": ys}
     # per-session lengths (from data.py rollout summary): the full prompt→end
     # trajectory, averaged over the round's sessions — what "序列长度" should mean
     d = STATE["data"]
@@ -491,6 +507,7 @@ def train_block():
     t = STATE["train"]
     keys = ["train/grad_norm", "train/loss", "train/pg_loss", "train/ppo_kl",
             "train/pg_clipfrac", "train/kl_loss", "train/entropy_loss",
+            "train/train_rollout_logprob_abs_diff", "train/tis", "train/tis_abs", "train/tis_clipfrac",
             "train/tis_masked", "train/tis_abs_masked", "train/logprob_abs_diff_masked"]
     out = {}
     for k in keys:
@@ -777,68 +794,6 @@ def operator_status():
     return data
 
 
-# ------------------ per-session decode throughput -----------------
-def session_throughput():
-    """Per-session decode tok/s from Polar completion_metrics.jsonl.
-
-    Mirrors CompletionMetricsAggregate: session tok/s = Σcompletion_tokens /
-    (Σlatency_ms/1000) over that session's completion events. Denominator is the
-    sum of per-request latencies (queue+prefill+decode), NOT session wall-clock
-    (excludes tool/verify gaps). Returns the distribution + percentiles.
-    """
-    c = STATE["tps_cache"]
-    if time.time() - c["ts"] < 20 and c["data"]:
-        return c["data"]
-    data = {"n": 0, "values": [], "p10": None, "p50": None, "p90": None,
-            "mean": None, "min": None, "max": None, "capped": 0}
-    # Match the CURRENT run (by run_id), consistent with the other Polar panels;
-    # mtime would grab a previous run's completion_metrics when this run is new.
-    run_id = _current_run_id()
-    if run_id:
-        files = glob.glob(os.path.join(POLAR_RUNS, "polar_*", "rollout_results",
-                                       "run_" + run_id, "**",
-                                       "completion_metrics.jsonl"),
-                          recursive=True)
-        files.sort(key=os.path.getmtime, reverse=True)
-        CAP = 800                       # newest N sessions (bound refresh cost)
-        capped = max(0, len(files) - CAP)
-        vals = []
-        for f in files[:CAP]:
-            ct, lt = 0, 0.0
-            try:
-                with open(f) as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            d = json.loads(line)
-                        except ValueError:
-                            continue
-                        ct += int(d.get("completion_tokens") or 0)
-                        lat = d.get("latency_ms")
-                        if lat:
-                            lt += float(lat)
-            except OSError:
-                continue
-            if ct > 0 and lt > 0:
-                vals.append(ct / (lt / 1000.0))
-        vals.sort()
-        if vals:
-            n = len(vals)
-            pct = lambda p: round(vals[min(n - 1, int(p * n))], 1)
-            data = {
-                "n": n,
-                "values": [round(v, 1) for v in vals],
-                "p10": pct(0.10), "p50": pct(0.50), "p90": pct(0.90),
-                "mean": round(sum(vals) / n, 1),
-                "min": round(vals[0], 1), "max": round(vals[-1], 1),
-                "capped": capped,
-            }
-    STATE["tps_cache"] = {"ts": time.time(), "data": data}
-    return data
-
-
 # ------------------------ training phase --------------------------
 def num_rollout_total():
     """--num-rollout of the running train_async.py (cached once found)."""
@@ -989,75 +944,42 @@ def solved_stats():
     return data
 
 
-def op_round_compare():
-    """Per-operator solve rate BY ROLLOUT ROUND, for ops sampled in >=2 rounds.
+TRAIN_ROUNDS_PROCESS = None
+TRAIN_ROUNDS_LAST_START = 0.0
+TRAIN_ROUNDS_LOCK = threading.Lock()
 
-    Round = rollout_step; a round's solve rate = solved sessions / sessions of
-    that op in that round (group_size ~= 8). delta = latest-round rate minus
-    first-round rate — the "前后两轮" lift that answers "did revisiting this
-    operator after more training help?". Rows sorted by delta desc. An op whose
-    latest round is still generating shows that round's partial solved/n.
-    Cached 30s (same 8KB-prefix scan trick as solved_stats)."""
-    c = STATE["oprounds_cache"]
-    if time.time() - c["ts"] < 30 and c["data"]:
-        return c["data"]
-    run_id = _current_run_id()
-    data = {"polar_run": run_id, "total_ops": 0, "repeated": 0,
-            "improved": 0, "declined": 0, "flat": 0, "rows": []}
-    if run_id:
-        files = [f for f in glob.glob(os.path.join(POLAR_RUNS, "polar_*",
-                 "rollout_results", "run_" + run_id, "**", "ses_*.json"),
-                 recursive=True) if "-eval-" not in f]   # training only
-        rs_re = re.compile(r'"rollout_step":\s*(\d+)')
-        op_re = re.compile(r'"op_name":\s*"([^"]+)"')
-        rw_re = re.compile(r'"reward":\s*([-\d.eE]+),\s*"success":\s*(true|false)')
-        ops = {}   # op_name -> {rollout_step: [solved, total]}
-        for f in files:
-            try:
-                head = open(f, "rb").read(8192).decode("utf-8", "ignore")
-            except OSError:
-                continue
-            rs, op, rw = rs_re.search(head), op_re.search(head), rw_re.search(head)
-            if not (rs and op and rw):
-                continue
-            cell = ops.setdefault(op.group(1), {}).setdefault(
-                int(rs.group(1)), [0, 0])
-            cell[1] += 1
-            if rw.group(2) == "true":
-                cell[0] += 1
-        rows = []
-        for op, steps in ops.items():
-            rounds = [{"r": s, "solved": sv, "n": n, "rate": round(sv / n, 3)}
-                      for s, (sv, n) in sorted(steps.items()) if n]
-            if len(rounds) < 2:
-                continue                      # only ops repeated across rounds
-            # TREND over ALL rounds (not just first vs last): least-squares slope of
-            # solve-rate vs appearance index. slope = per-revisit lift; trend =
-            # slope*(k-1) = fitted first->last change using every point (robust to the
-            # noisy single endpoints). mono = (#up - #down)/(k-1) monotonicity, -1..1.
-            rates = [r["rate"] for r in rounds]
-            k = len(rates)
-            mx = (k - 1) / 2.0
-            my = sum(rates) / k
-            sxx = sum((i - mx) ** 2 for i in range(k))
-            sxy = sum((i - mx) * (y - my) for i, y in enumerate(rates))
-            slope = (sxy / sxx) if sxx else 0.0
-            trend = slope * (k - 1)
-            ups = sum(1 for a, b in zip(rates, rates[1:]) if b > a)
-            downs = sum(1 for a, b in zip(rates, rates[1:]) if b < a)
-            rows.append({"op": op.replace("cuda_llm_ops_1_2_simple_", ""),
-                         "full": op, "rounds": rounds,
-                         "delta": round(rates[-1] - rates[0], 3),   # raw first->last (kept for ref)
-                         "slope": round(slope, 3),                  # per-revisit lift
-                         "trend": round(trend, 3),                  # all-points fitted change
-                         "mono": round((ups - downs) / (k - 1), 2)})
-        rows.sort(key=lambda r: (-r["trend"], r["op"]))
-        EPS = 0.05                            # deadband: |trend|<=5pp counts as flat
-        data.update(total_ops=len(ops), repeated=len(rows), rows=rows,
-                    improved=sum(1 for r in rows if r["trend"] > EPS),
-                    declined=sum(1 for r in rows if r["trend"] < -EPS),
-                    flat=sum(1 for r in rows if abs(r["trend"]) <= EPS))
-    STATE["oprounds_cache"] = {"ts": time.time(), "data": data}
+
+def op_round_compare():
+    """Serve a small local summary; load large training dumps out of process."""
+    global TRAIN_ROUNDS_PROCESS, TRAIN_ROUNDS_LAST_START
+    run = _current_run_id()
+    data = {"polar_run": run, "rounds": [], "errors": {}}
+    if not run or not re.fullmatch(r"[A-Za-z0-9_-]+", run):
+        return data
+    cache_dir = "/tmp/vime_dashboard_train_rounds"
+    cache = os.path.join(cache_dir, run + ".json")
+    if TRAIN_ROUNDS_LOCK.acquire(blocking=False):
+        try:
+            idle = TRAIN_ROUNDS_PROCESS is None or TRAIN_ROUNDS_PROCESS.poll() is not None
+            if idle and time.time() - TRAIN_ROUNDS_LAST_START > 60:
+                TRAIN_ROUNDS_LAST_START = time.time()
+                base = os.path.dirname(os.path.abspath(__file__))
+                TRAIN_ROUNDS_PROCESS = subprocess.Popen(
+                    [sys.executable, os.path.join(base, "tools/dashboard_train_rounds.py"),
+                     "--run", run, "--dump-dir", os.environ.get("RL_TRAIN_DUMP_DIR", os.path.join(base, "output/polar_bridge")),
+                     "--output", cache], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        finally:
+            TRAIN_ROUNDS_LOCK.release()
+    try:
+        with open(cache) as f:
+            cached = json.load(f)
+        if cached.get("polar_run") == run:
+            data = cached
+    except (OSError, ValueError):
+        pass
+    data["loading"] = TRAIN_ROUNDS_PROCESS is not None and TRAIN_ROUNDS_PROCESS.poll() is None
     return data
 
 
@@ -1363,7 +1285,6 @@ def build_metrics():
         "solved_stats": solved_stats(),
         "op_rounds": op_round_compare(),
         "health": health_metrics(),
-        "session_tps": session_throughput(),
         "phase": phase_status(),
     }
 
@@ -1632,7 +1553,7 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
 <div class=left>
 <div class=kpis id=kpis></div>
 <section class=sec style="--sa:#8e8e93">
-  <div class=card><h2>🔁 重复算子 · 前后轮解题率对比 (≥2轮)</h2><div id=ops></div></div>
+  <div class=card><h2>每轮训练 · 算子组成 / 解对率 / Speedup</h2><div id=ops></div></div>
 </section>
 <section class=sec id=sec-signal style="--sa:#34c759">
   <div class=sechead><span class=secbadge>信号质量</span></div>
@@ -1640,7 +1561,6 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
     <div class=card><h2>reward (per rollout)</h2><canvas id=c_reward></canvas></div>
     <div class=card><h2>🧭 去噪 reward 曲线 (扣除 op 组成噪声 · MA7=1个epoch)</h2><canvas id=c_reward_adj></canvas><div id=reward_adj_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
     <div class=card><h2>📚 每 epoch 平均 reward (epoch k = 每题的第 k 次出现 · 每题各一次 · 未满不画)</h2><canvas id=c_epoch_reward></canvas><div id=epoch_reward_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
-    <div class=card><h2>🔬 CoT 放开监视 · 训推一致 + 塌缩 + 护栏</h2><canvas id=c_cot></canvas><div id=cot_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
   </div>
 </section>
 <section class=sec id=sec-train style="--sa:#0a84ff">
@@ -1649,15 +1569,14 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
     <div class=card><h2>loss / pg_loss</h2><canvas id=c_loss></canvas></div>
     <div class=card><h2>grad_norm (per train step)</h2><canvas id=c_grad></canvas></div>
     <div class=card><h2>entropy(每 train step · 防策略收窄)</h2><canvas id=c_entropy></canvas></div>
-    <div class=card><h2>🎯 零方差组占比 (组内 reward 全等 → 零梯度 · 目标&lt;10%)</h2><canvas id=c_zerovar></canvas><div id=zerovar_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
+    <div class=card><h2>训推一致性 · |Δlogprob| / |TIS−1| / 裁剪比例</h2><canvas id=c_consistency></canvas><div id=consistency_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
   </div>
 </section>
 <section class=sec id=sec-rollout style="--sa:#bf5af2">
   <div class=sechead><span class=secbadge>生成 / Rollout</span></div>
   <div class=grid>
     <div class=card><h2>序列长度 · 每 session 均值 · K tokens(整段 prompt→结束 / 仅生成)</h2><canvas id=c_len></canvas></div>
-    <div class=card><h2>rollout_time (h) / staleness</h2><canvas id=c_time></canvas></div>
-    <div class=card><h2>per-session decode tok/s 分布(单会话:Σtok / Σ请求延迟)</h2><canvas id=c_tps></canvas><div id=tps_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
+    <div class=card><h2>rollout / actor train (h) / staleness</h2><canvas id=c_time></canvas><div class=muted style="font-size:11px">训练耗时包含前向、反向和优化器更新；每轮训练结束后显示。</div></div>
   </div>
 </section>
 <section class=sec id=sec-sys style="--sa:#ff9f0a">
@@ -1688,7 +1607,7 @@ function setTheme(t){document.documentElement.setAttribute('data-theme',t);theme
 theme.onclick=()=>{setTheme(document.documentElement.getAttribute('data-theme')==='light'?'dark':'light');tick();};
 setTheme(localStorage.getItem('rl_theme')||'light');
 const CHARTS={},HOVER={};
-let opPage=0,opPageRun=null;   // 重复算子表格:当前页 + 所属 run(换 run 归零)
+let opPage=0,opPageRun=null,opRound=null; // null follows the latest training round
 const tv=v=>v==null?'—':(Math.abs(v)>=1?(+v).toFixed(3):(+v).toPrecision(3));
 function draw(id,series,opt={}){
  const cv=$(id),dpr=devicePixelRatio||1;const W=cv.clientWidth,H=cv.clientHeight;
@@ -1748,29 +1667,6 @@ const fmt=(v,d=3)=>v==null?'—':(+v).toFixed(d);
 const fmtDur=s=>{s=Math.max(0,Math.floor(s));const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),ss=s%60;
   return d?`${d}d ${h}h ${m}m`:h?`${h}h ${m}m ${ss}s`:m?`${m}m ${ss}s`:`${ss}s`;};
 const barColor=p=>p>90?'#ff3b30':p>70?'#ff9f0a':'#34c759';
-// per-session tok/s 直方图(柱状图 + 中位垂直线)
-function drawHist(id,vals){
- const cv=$(id),dpr=devicePixelRatio||1;const W=cv.clientWidth,H=cv.clientHeight;
- cv.width=W*dpr;cv.height=H*dpr;const g=cv.getContext('2d');g.scale(dpr,dpr);
- g.clearRect(0,0,W,H);const pad={l:36,r:10,t:12,b:26};
- if(!vals||!vals.length){g.fillStyle='#484f58';g.font='12px sans-serif';g.fillText('waiting for data…',W/2-40,H/2);return;}
- const mn=Math.min(...vals),mx=Math.max(...vals),lo=mn,hi=mx>mn?mx:mn+1;
- const NB=Math.min(24,Math.max(6,Math.ceil(Math.sqrt(vals.length)))),bw=(hi-lo)/NB;
- const bins=new Array(NB).fill(0);
- vals.forEach(v=>{let b=Math.floor((v-lo)/bw);if(b<0)b=0;if(b>=NB)b=NB-1;bins[b]++;});
- const bmax=Math.max(...bins,1),CG=css('--grid'),CM=css('--muted');
- g.strokeStyle=CG;g.fillStyle=CM;g.font='11px sans-serif';g.lineWidth=1;
- for(let i=0;i<=3;i++){const y=pad.t+i/3*(H-pad.t-pad.b);g.beginPath();g.moveTo(pad.l,y);g.lineTo(W-pad.r,y);g.stroke();
-   g.fillText(Math.round(bmax-bmax*i/3),2,y+3);}
- const plotW=W-pad.l-pad.r,plotH=H-pad.t-pad.b,axy=H-pad.b;
- for(let i=0;i<NB;i++){const x=pad.l+i/NB*plotW,w=plotW/NB-1,h=bins[i]/bmax*plotH;
-   g.fillStyle='#0a84ff';g.fillRect(x,axy-h,Math.max(1,w),h);}
- const med=vals[Math.floor(vals.length/2)],mx_=pad.l+(hi>lo?(med-lo)/(hi-lo):0.5)*plotW;
- g.strokeStyle='#ff9500';g.setLineDash([4,3]);g.beginPath();g.moveTo(mx_,pad.t);g.lineTo(mx_,axy);g.stroke();g.setLineDash([]);
- g.fillStyle='#ff9500';g.font='11px sans-serif';g.fillText('中位 '+med,Math.min(mx_+3,W-pad.r-46),pad.t+10);
- g.fillStyle=CM;g.textAlign='center';[0,0.5,1].forEach(f=>g.fillText((lo+f*(hi-lo)).toFixed(0),pad.l+f*plotW,axy+13));
- g.textAlign='left';g.globalAlpha=.6;g.fillText('tok/s',pad.l+plotW/2-12,H-2);g.globalAlpha=1;
-}
 // reward 迷你趋势线(host 面板内,无轴)
 function drawSpark(id,vals){
  const cv=$(id);if(!cv)return;const dpr=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
@@ -1816,41 +1712,23 @@ async function tick(){
    `已完成 <b>${ER.x.length}</b> 个 epoch(每题各出现1次 · 全 <b>${ER.N}</b> 题)· 最新 <b>${fmt(ER.raw[ER.raw.length-1],3)}</b> · 全程Δ <b style="color:${(ER.slope||0)>=0?'#34c759':'#ff3b30'}">${(ER.slope>=0?'+':'')+fmt(ER.slope,3)}</b>${_sp?` · 第${ER.x[ER.x.length-1]}次出现分布在 rollout ${_sp[0]}-${_sp[1]}`:''}`
    :`尚无完整 epoch(需先把全 ${ER.N||50} 题各跑过一遍)`;
  draw('c_entropy',[S(T.entropy_loss,'#bf5af2','entropy'),MA(T.entropy_loss,5,'#ff9500','MA5')],{xl:'train step'});
- // CoT 放开监视:训推一致(|Δlogprob|_masked / |TIS-1|_masked)曲线 + 塌缩/护栏状态行
- draw('c_cot',[S(T.logprob_abs_diff_masked,'#ff2d55','|Δlogprob|_masked'),S(T.tis_abs_masked,'#ff9f0a','|TIS-1|_masked'),MA(T.logprob_abs_diff_masked,5,'#0a84ff','MA5')],{xl:'train step',min:0});
- {const ld=last(T.logprob_abs_diff_masked),ir=meta.integrity_rejects||0,en=last(T.entropy_loss),rp=last(R.repetition);
-  const cD=ld==null?'#86868b':(ld>0.06?'#ff3b30':ld>0.04?'#ff9f0a':'#34c759');
-  const cI=ir>0?'#ff3b30':'#34c759';
-  const cE=en==null?'#86868b':(en<0.05?'#ff3b30':en<0.06?'#ff9f0a':'#34c759');
-  $('cot_stat').innerHTML=`训推 |Δlogprob|_masked <b style="color:${cD}">${fmt(ld,4)}</b> <span class=muted>(基线≈0.019 · 放开CoT跳高=推理段训推不一致)</span> · `
-   +`护栏 INTEGRITY-REJECT <b style="color:${cI}">${ir}</b> <span class=muted>(&gt;0=坏logprob进训练)</span> · `
-   +`entropy <b style="color:${cE}">${fmt(en,3)}</b> <span class=muted>(跌破~0.05预警塌缩)</span> · `
-   +`repetition <b style="color:${(rp||0)>0.02?'#ff9f0a':'#34c759'}">${fmt(rp,3)}</b>`;}
  draw('c_grad',[S(T.grad_norm,'#ff9f0a')],{xl:'train step'});
  draw('c_loss',[S(T.loss,'#0a84ff','loss'),S(T.pg_loss,'#bf5af2','pg_loss')],{xl:'train step'});
  draw('c_len',[SK(R.total_len_mean,'#ff9500','整段 total(prompt→结束)'),SK(R.sess_resp_len_mean,'#0a84ff','仅生成 response')],{unit:'K'});
- draw('c_time',[SH(R.rollout_time,'#bf5af2','time(h)'),S(R.staleness,'#34c759','staleness')]);
- // 信号质量健康面板:零方差组占比
- const H=m.health||{},zv=H.zero_var||{x:[],frac:[],reward_mean:[]};
- draw('c_zerovar',[S({x:zv.x,y:zv.frac},'#ff2d55','零方差组占比'),MA({x:zv.x,y:zv.frac},5,'#ff9500','MA'+MAW),S({x:zv.x,y:zv.reward_mean},'#8b949e','reward均值')],{min:0,xl:'rollout'});
+ draw('c_time',[SH(R.rollout_time,'#bf5af2','rollout(h)'),SH(R.actor_train_time,'#ff9500','actor train(h)'),S(R.staleness,'#34c759','staleness')]);
+ // Training-reported mismatch metrics; clipping is plotted as a 0–1 fraction.
+ const H=m.health||{};
+ draw('c_consistency',[S(T.train_rollout_logprob_abs_diff,'#0a84ff','|Δlogprob|'),S(T.tis_abs,'#ff9500','|TIS−1|'),S(T.tis_clipfrac,'#bf5af2','TIS clipfrac')],{min:0,xl:'train step'});
+ {const clip=last(T.tis_clipfrac);
+ $('consistency_stat').innerHTML=
+   `最新 |Δlogprob| <b>${fmt(last(T.train_rollout_logprob_abs_diff),5)}</b> · |TIS−1| <b>${fmt(last(T.tis_abs),5)}</b> · TIS 均值 <b>${fmt(last(T.tis),5)}</b> · 裁剪比例 <b>${clip==null?'—':(clip*100).toFixed(3)+'%'}</b>`
+   +'<br>采用训练日志统计口径；曲线中的裁剪比例为 0–1。训练步骤结束后更新，缺失指标显示 —。';}
  // 去噪 reward 曲线:raw(灰) vs op组成校正(蓝) vs MA7趋势(绿)
  const RA=H.reward_adj||{x:[],raw:[],adj:[],ma:[]};
  draw('c_reward_adj',[S({x:RA.x,y:RA.adj},'#0a84ff','op校正(session口径)'),S({x:RA.x,y:RA.ma},'#34c759','MA7 趋势')],{xl:'rollout'});
  $('reward_adj_stat').innerHTML=(RA.x&&RA.x.length)?
    `最新 MA7 <b>${fmt(RA.ma[RA.ma.length-1],3)}</b> · 全程Δ <b style="color:${(RA.slope||0)>=0?'#34c759':'#ff3b30'}">${(RA.slope>=0?'+':'')+fmt(RA.slope,3)}</b> · 已扣除~70%抽样噪声;仍为训练集/固定输入趋势,非泛化`
    :'暂无 session 数据';
- $('zerovar_stat').innerHTML=H.n_sessions?
-   `sessions <b>${H.n_sessions}</b> · 最新占比 <b style="color:${(H.latest_zero_var_frac||0)>0.1?'#ff3b30':'#34c759'}">${fmt(H.latest_zero_var_frac,3)}</b> (目标&lt;0.10) · 组数 ${zv.n_groups?zv.n_groups[zv.n_groups.length-1]:'—'}`
-   +` · top错误 ${(H.errors||[]).map(e=>e[0]+':'+e[1]).join(' | ')||'—'}`
-   :'暂无 session 数据';
- // per-session decode tok/s 分布 + sglang 对比
- const tp=m.session_tps||{};
- drawHist('c_tps',tp.values||[]);
- $('tps_stat').innerHTML = tp.n ?
-   `n=${tp.n} sessions · p10 <b>${tp.p10}</b> · 中位 <b>${tp.p50}</b> · p90 <b>${tp.p90}</b> · mean ${tp.mean} · [${tp.min}, ${tp.max}] tok/s`
-   +(tp.capped?` · <span style="color:#ff9f0a">仅最近${tp.n}个(略${tp.capped}个)</span>`:'')
-   +`　│　对比 sglang decode 聚合 ≈ <b>${fmt(m.sglang&&m.sglang.throughput,0)}</b> tok/s`
-   : '<span>暂无 completion_metrics 数据</span>';
  // 本机 + Rollout 节点统一资源视图。NPU 和引擎数据仍复用各自现有缓存，页面不直探 engine。
  const renderNpus=cards=>(cards||[]).map(n=>{const hp=n.hbm_total?100*n.hbm_used/n.hbm_total:0,ap=n.aicore??0;
    return `<div class=row><b>NPU ${n.id}</b><span class=muted>AICore ${ap}% · HBM ${hp.toFixed(0)}% (${(n.hbm_used/1024).toFixed(1)}/${(n.hbm_total/1024).toFixed(0)}GB) · ${n.temp}°C</span></div>
@@ -1946,36 +1824,30 @@ async function tick(){
     <div class=row><span>queue-req</span><b>${s.queue_req??0}</b></div>
     ${s.prefill_newtok!=null?`<div class=row><span>prefill new/cached</span><b>${s.prefill_newtok}/${s.prefill_cached}</b></div>`:''}`
    :'<span class=muted>暂无 decode 记录</span>';
- // 重复算子(≥2轮): 表头色块=提升/下降/持平数, 行=各轮解题率+首轮→最新轮Δ, 分页(块高恒定)
- const OR=m.op_rounds||{},orows=OR.rows||[];
- const PS=10,np=Math.max(1,Math.ceil(orows.length/PS));
- if(OR.polar_run!==opPageRun){opPageRun=OR.polar_run;opPage=0;}
+ // Actual scheduled training samples, grouped by operator and training round.
+ const OR=m.op_rounds||{},rounds=OR.rounds||[];
+ if(OR.polar_run!==opPageRun){opPageRun=OR.polar_run;opPage=0;opRound=null;}
+ const selected=rounds.find(r=>r.round===opRound)||rounds[rounds.length-1];
+ const orows=selected?selected.rows:[],PS=10,np=Math.max(1,Math.ceil(orows.length/PS));
  opPage=Math.min(opPage,np-1);
- const rateC=v=>v>=0.75?'#34c759':v>=0.4?'#ff9f0a':'#ff3b30';
- const seg=r=>`r${r.r} <b style="color:${rateC(r.rate)}">${Math.round(r.rate*100)}%</b><span class=muted style="font-size:10px"> ${r.solved}/${r.n}</span>`;
- const segT=r=>`r${r.r} ${Math.round(r.rate*100)}%(${r.solved}/${r.n})`;
- const tb=orows.slice(opPage*PS,opPage*PS+PS).map(o=>{
-   const d=o.trend,dc=d>0.05?'#34c759':d<-0.05?'#ff3b30':'#86868b';
-   const dt=(d>0.05?'+':d<-0.05?'-':'±')+Math.round(Math.abs(d)*100)+'pp';
-   const tip=`趋势(全轮最小二乘)${dt} · 斜率${(o.slope>=0?'+':'')}${Math.round(o.slope*100)}pp/次复现 · 原始首末Δ${(o.delta>=0?'+':'')}${Math.round(o.delta*100)}pp · 单调性${o.mono}(+1一路升/-1一路降)`;
-   return `<tr><td style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${o.full}">${o.op}</td>`
-    +`<td style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${o.rounds.map(segT).join(' → ')}">${o.rounds.map(seg).join('<span class=muted> → </span>')}</td>`
-    +`<td style="text-align:right;font-weight:700;color:${dc};white-space:nowrap" title="${tip}">${dt}</td></tr>`;});
- if(!orows.length)tb.push(`<tr><td colspan=3 class=muted style="padding:6px 4px">当前 run 尚无被跑满两轮的算子</td></tr>`);
- while(tb.length<PS)tb.push('<tr><td>&nbsp;</td><td></td><td></td></tr>');   // 填充行:块高不随页变化
- $('ops').innerHTML=`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;margin-bottom:8px">
-   <span class=tag style="background:#34c75922;color:#34c759">提升 <b>${OR.improved||0}</b></span>
-   <span class=tag style="background:#ff3b3022;color:#ff3b30">下降 <b>${OR.declined||0}</b></span>
-   <span class=tag style="background:#86868b22;color:#86868b">持平 <b>${OR.flat||0}</b></span>
-   <span class=muted style="font-size:11px" title="同一算子在≥2个 rollout 轮被重复采样;趋势=对该题各轮解题率按出现次序做最小二乘拟合的首→末变化(用上所有中间轮,比只看首尾两点稳);±5pp 内算持平。鼠标悬停单元格看斜率/原始Δ/单调性">重复 <b style="color:var(--text)">${OR.repeated||0}</b>/${OR.total_ops||0} 算子 · 趋势=全轮最小二乘(±5pp死区)</span>
-   <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
-     <button class=pgbtn id=opPrev ${opPage<=0?'disabled':''}>‹ 上一页</button>
-     <span class=muted style="font-size:11px">${orows.length?opPage+1:0}/${np} 页</span>
-     <button class=pgbtn id=opNext ${opPage>=np-1?'disabled':''}>下一页 ›</button></span>
- </div>
- <table style="table-layout:fixed"><thead><tr>
-   <th style="width:215px">算子</th><th>各轮解题率 (r=rollout 轮)</th><th style="width:72px;text-align:right" title="全轮最小二乘趋势">趋势</th>
- </tr></thead><tbody>${tb.join('')}</tbody></table>`;
+ const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const speed=v=>v==null?'—':fmt(v,3)+'×';
+ const tb=orows.slice(opPage*PS,opPage*PS+PS).map(o=>`<tr>
+   <td style="overflow-wrap:anywhere">${esc(o.op)}</td>
+   <td>${o.n} <span class=muted>(${(o.share*100).toFixed(1)}%)</span><div class=bar><span style="width:${o.share*100}%;background:#0a84ff"></span></div></td>
+   <td>${o.trainable}/${o.n}</td>
+   <td>${o.rate==null?'—':(o.rate*100).toFixed(1)+'%'} <span class=muted>(${o.solved}/${o.n})${o.known<o.n?' · 缺判题 '+(o.n-o.known):''}</span></td>
+   <td>${speed(o.speedup_mean)} <span class=muted>n=${o.speedup_n}</span></td>
+   <td>${speed(o.speedup_max)}</td></tr>`);
+ if(!orows.length)tb.push('<tr><td colspan=6 class=muted>尚无训练样本汇总；训练数据保存后自动更新。</td></tr>');
+ $('ops').innerHTML=`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+   <label>训练轮次 <select id=opRoundSelect><option value="latest" ${opRound==null?'selected':''}>最新轮次</option>${rounds.map(r=>`<option value="${r.round}" ${opRound===r.round?'selected':''}>第 ${r.round} 轮 · ${r.n} 样本</option>`).join('')}</select></label>
+   <span>${selected?'第 '+selected.round+' 轮 · '+selected.n+' 样本 · '+orows.length+' 种算子 · '+selected.trainable+' 个非零 mask 样本':''}</span>
+   <span class=muted>${OR.loading?'正在更新统计…':''}${Object.keys(OR.errors||{}).length?' · 部分轮次数据待核对':''}</span>
+   <span style="margin-left:auto"><button class=pgbtn id=opPrev ${opPage<=0?'disabled':''}>‹ 上一页</button> ${opPage+1}/${np} <button class=pgbtn id=opNext ${opPage>=np-1?'disabled':''}>下一页 ›</button></span>
+ </div><div style="overflow-x:auto"><table><thead><tr><th>算子</th><th>样本数 / 占比</th><th>非零 mask</th><th>解对率（解对/样本）</th><th>平均 Speedup</th><th>最高 Speedup</th></tr></thead><tbody>${tb.join('')}</tbody></table></div>
+ <div class=muted style="margin-top:10px;font-size:11px">按训练调度实际选中的样本统计，包含零 mask 占位样本；轮次从 0 开始，训练数据保存后显示。解对依据判题 success；Speedup 为相对 PyTorch 的加速比，仅统计解对且测速有效的样本，n 为测速样本数。大于 1× 表示更快，缺失值显示 —。</div>`;
+ $('opRoundSelect').onchange=e=>{opRound=e.target.value==='latest'?null:Number(e.target.value);opPage=0;tick();};
  $('opPrev').onclick=()=>{if(opPage>0){opPage--;tick();}};
  $('opNext').onclick=()=>{if(opPage<np-1){opPage++;tick();}};
 }
