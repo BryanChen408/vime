@@ -2,6 +2,7 @@
 # and https://github.com/OpenRLHF/OpenRLHF/blob/10c733694ed9fbb78a0a2ff6a05efc7401584d46/openrlhf/trainer/ppo_utils/experience_maker.py
 
 from argparse import Namespace
+import os
 
 import torch
 import torch.distributed as dist
@@ -149,8 +150,15 @@ def compute_policy_loss(
 
 
 def compute_log_probs(logits: torch.Tensor, tokens: torch.Tensor, process_group: dist.ProcessGroup | None):
-    # TODO: when megatron is not installed, fall back to naive implementation
-    from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+    # Match current Slime's FP32 log-prob backward without changing our forward,
+    # entropy implementation, or checkpointing. Explicit opt-out restores the
+    # historical Megatron BF16 rounding for reproducible rollback.
+    if os.environ.get("VIME_LEGACY_LOGPROB_BF16", "0") == "1":
+        from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+    else:
+        from vime.utils.fp32_cross_entropy import (
+            fp32_vocab_parallel_cross_entropy as fused_vocab_parallel_cross_entropy,
+        )
 
     # convert to [seq_len, batch_size, vocab_size] as expected by fused_vocab_parallel_cross_entropy
     logits = logits.unsqueeze(1)
@@ -716,6 +724,10 @@ def chunked_logprob_entropy_from_hidden(
     tokens_chunks = tokens.chunk(num_chunks, dim=0)
     log_probs, entropys = [], []
     use_ckpt = torch.is_grad_enabled()
+    # Fusion is the default. Preserve the existing one-switch legacy rollback
+    # unless the caller explicitly chooses a fusion setting.
+    fused_default = "0" if os.environ.get("VIME_LEGACY_LOGPROB_BF16", "0") == "1" else "1"
+    use_fused = os.environ.get("VIME_FUSED_LOGPROB_ENTROPY", fused_default) == "1"
 
     for h_chunk, t_chunk in zip(hidden_chunks, tokens_chunks, strict=True):
         # 传 h_chunk 和 lm_head_weight 作显式参数(有 grad),t_chunk/tp_group 闭包捕获(无 grad)。
@@ -724,6 +736,11 @@ def chunked_logprob_entropy_from_hidden(
             # fp32,w 是 bf16 权重)。cast 回 w.dtype 复现模型 bf16 matmul → 与 full-logits
             # 路径逐位一致(P1);同时避免 fp32×bf16 dtype 报错。
             logit = torch.matmul(h.to(w.dtype), w.t()).float()   # [chunk_s, vocab/tp]
+            if use_fused:
+                from vime.utils.fused_logprob_entropy import fused_logprob_entropy
+
+                lp, ent = fused_logprob_entropy(logit, t, tp_group, with_entropy=with_entropy)
+                return (lp, ent) if with_entropy else lp
             # compute_log_probs/entropy 对 logits 做 in-place 操作 → 各传 clone
             lp = compute_log_probs(logit.clone(), t, tp_group)
             ent = compute_entropy_from_logits(logit.clone(), tp_group) if with_entropy else None

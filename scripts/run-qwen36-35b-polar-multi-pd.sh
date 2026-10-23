@@ -538,12 +538,29 @@ ADDCFG_PARTS=()
 # [vime 2026-07-15 EXPERIMENTAL] FEAT_TRAIN_EXPANDABLE=1:把 expandable_segments forward 进训练 actor
 #   (ray actor 不继承父 env,必须经 --train-env-vars)。这是 OOM 所在的 88 训练侧,不碰 vLLM/CaMem/assert。
 #   默认 0 = 不变。与 vLLM 侧的 VIME_VLLM_KEEP_EXPANDABLE 独立。
+# 精度回退也合并进同一份 actor 环境；默认不再做 CE 梯度的中间 BF16 舍入。
+case "${VIME_LEGACY_LOGPROB_BF16:-0}" in
+   0|1) ;;
+   *) echo "VIME_LEGACY_LOGPROB_BF16 must be 0 or 1" >&2; exit 1 ;;
+esac
+_FUSED_LOGPROB_DEFAULT=1
+[ "${VIME_LEGACY_LOGPROB_BF16:-0}" = "1" ] && _FUSED_LOGPROB_DEFAULT=0
+VIME_FUSED_LOGPROB_ENTROPY=${VIME_FUSED_LOGPROB_ENTROPY:-${_FUSED_LOGPROB_DEFAULT}}
+case "${VIME_FUSED_LOGPROB_ENTROPY}" in
+   0|1) ;;
+   *) echo "VIME_FUSED_LOGPROB_ENTROPY must be 0 or 1" >&2; exit 1 ;;
+esac
+_LEGACY_LOGPROB_ENV=""
+[ -n "${VIME_LEGACY_LOGPROB_BF16:-}" ] && \
+   _LEGACY_LOGPROB_ENV=",\"VIME_LEGACY_LOGPROB_BF16\":\"${VIME_LEGACY_LOGPROB_BF16}\""
 if [ "${FEAT_TRAIN_EXPANDABLE:-0}" = "1" ]; then
    # train_env_vars JSON 合并注入(argparse 后者覆盖,--train-env-vars 只能传一次;
    # QWEN36_CP_MODE=gather_dup 时顺带转发 GDN 的 CP 模式,用于 A/B 归因实验)
    _QWEN36_CP_ENV=""
    [ "${QWEN36_CP_MODE:-}" = "gather_dup" ] && _QWEN36_CP_ENV=",\"QWEN36_CP_MODE\":\"gather_dup\""
-   PERF_ARGS+=(--train-env-vars "{\"PYTORCH_NPU_ALLOC_CONF\":\"${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}\"${_QWEN36_CP_ENV}}")
+   PERF_ARGS+=(--train-env-vars "{\"PYTORCH_NPU_ALLOC_CONF\":\"${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}\"${_QWEN36_CP_ENV}${_LEGACY_LOGPROB_ENV},\"VIME_FUSED_LOGPROB_ENTROPY\":\"${VIME_FUSED_LOGPROB_ENTROPY}\"}")
+else
+   PERF_ARGS+=(--train-env-vars "{\"VIME_FUSED_LOGPROB_ENTROPY\":\"${VIME_FUSED_LOGPROB_ENTROPY}\"${_LEGACY_LOGPROB_ENV}}")
 fi
 # [vime 2026-07-15 B] FEAT_OPT2=1:对齐 slime 开 opt-level 2 + moe-permute-fusion(NPU 融合算子省 unfused
 #   MoE permute 的中间张量 + workspace)。opt-level 值在上面数组处按 FEAT_OPT2 切;此处补 --moe-permute-fusion。
