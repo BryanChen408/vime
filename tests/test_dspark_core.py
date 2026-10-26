@@ -167,7 +167,13 @@ def test_tiny_draft_backward_and_frozen_weights(config, length, supervised, dtyp
     model = build_dspark_model(config, nn.Embedding(12, 8), nn.Linear(8, 12, bias=False)).to(dtype)
     hidden = torch.randn(2, length, 16, dtype=dtype, requires_grad=True)
     last_hidden = torch.randn(2, length, 8, dtype=dtype, requires_grad=True)
-    output = model(torch.randint(0, 12, (2, length)), hidden, torch.full((2, length), float(supervised)), last_hidden)
+    output = model(
+        torch.randint(0, 12, (2, length)),
+        hidden,
+        torch.full((2, length), float(supervised)),
+        last_hidden,
+        target_lm_head_weight=torch.randn(12, 8, dtype=dtype),
+    )
     assert output.draft_logits.shape == (2, 4, 3, 12)
     loss, _ = compute_dspark_loss(outputs=output, config=config)
     assert torch.isfinite(loss)

@@ -74,6 +74,15 @@ def validate_dspark_args(args):
         if getattr(args, name, False):
             raise ValueError(f"DSpark does not yet support {name}")
 
+    if getattr(args, "calculate_per_token_loss", False):
+        raise ValueError("DSpark currently requires calculate_per_token_loss=False")
+    if getattr(args, "only_train_params_name_list", None) or getattr(args, "freeze_params_name_list", None):
+        raise ValueError("DSpark uses --dspark-freeze-policy; parameter-name freeze filters are not supported")
+    if getattr(args, "mtp_num_layers", None):
+        raise ValueError("DSpark currently requires a policy without MTP layers")
+    if getattr(args, "fp8", None) or getattr(args, "fp8_param_gather", False):
+        raise ValueError("DSpark training currently supports FP32/BF16 policy weights, not FP8")
+
     metadata = {}
     draft = {}
     checkpoint_path = getattr(args, "dspark_pretrained_model", None)

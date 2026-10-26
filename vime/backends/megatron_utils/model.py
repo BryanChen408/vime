@@ -543,7 +543,11 @@ def train_one_step(
             old_stage = os.environ["ROUTING_REPLAY_STAGE"]
             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
 
+        dspark_enabled = getattr(args, "dspark_enabled", False) and args.loss_type != "value_loss"
+        dspark_outputs = dspark_config = None
         if return_schedule_plan:
+            if dspark_enabled:
+                raise ValueError("DSpark does not support combined 1f1b schedule plans")
             assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
             position_ids = None
             output_tensor = model.build_schedule_plan(
@@ -570,12 +574,35 @@ def train_one_step(
             if args.enable_mtp_training:
                 forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}
 
-            output_tensor = model(**forward_kwargs)
+            if dspark_enabled:
+                from vime.backends.megatron_utils.dspark.hidden_capture import forward_with_dspark
+
+                output_tensor, dspark_outputs, dspark_config = forward_with_dspark(
+                    model,
+                    forward_kwargs,
+                    batch,
+                    args.dspark_target_layer_ids,
+                    freeze_policy=args.dspark_freeze_policy,
+                )
+            else:
+                output_tensor = model(**forward_kwargs)
 
         _log_npu_mem("post-fwd-mb", step_id)  # [MEM PROBE] per-microbatch post-fwd; prints on OOM step BEFORE bwd → catches the 24 GiB
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
 
+        if dspark_outputs is not None:
+            from vime.backends.megatron_utils.dspark.loss import build_combined_loss_fn
+
+            return output_tensor, build_combined_loss_fn(
+                loss_function,
+                args,
+                batch,
+                num_microbatches,
+                step_global_batch_size,
+                dspark_outputs,
+                dspark_config,
+            )
         return output_tensor, partial(loss_function, args, batch, num_microbatches, step_global_batch_size)
 
     # Forward pass.

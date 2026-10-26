@@ -336,6 +336,8 @@ class DSparkModel(nn.Module):
         target_hidden_states: torch.Tensor,
         loss_mask: torch.Tensor,
         target_last_hidden_states: torch.Tensor | None = None,
+        target_lm_head_weight: torch.Tensor | None = None,
+        target_lm_head_bias: torch.Tensor | None = None,
     ) -> DSparkForwardOutput:
         """DSpark training forward.
 
@@ -345,7 +347,10 @@ class DSparkModel(nn.Module):
                 Concatenated hidden states from policy's target_layer_ids.
             loss_mask: [bsz, seq_len] loss mask (1 for supervised tokens)
             target_last_hidden_states: [bsz, seq_len, hidden] (optional)
-                Policy's last layer hidden states, for L_tv/L_conf computation.
+                Policy decoder output AFTER its final norm, for L_tv/L_conf.
+            target_lm_head_weight: actual policy output weight (including tied embeddings).
+                Required with target_last_hidden_states; never use the draft head as teacher.
+            target_lm_head_bias: optional policy output bias.
         Returns:
             DSparkForwardOutput
         """
@@ -353,6 +358,9 @@ class DSparkModel(nn.Module):
         if seq_len == 0:
             raise ValueError("DSpark requires a nonempty input sequence")
         device = input_ids.device
+        vocab_size = self.config.org_vocab_size or self.config.vocab_size
+        if target_last_hidden_states is not None and target_lm_head_weight is None:
+            raise ValueError("DSpark teacher logits require the actual policy output head weight")
 
         # 1. Sample anchor positions
         anchor_positions, block_keep_mask = sample_anchor_positions(
@@ -434,12 +442,14 @@ class DSparkModel(nn.Module):
                 2,
                 target_pred_indices.unsqueeze(-1).expand(-1, -1, -1, target_last_hidden_states.size(-1)),
             )  # [bsz, num_blocks, block_size, hidden]
-            # Detach target logits: the l1_loss gradient must NOT flow
-            # back through the policy model. The draft model is trained to
-            # predict the target, not the other way around.
-            # Upstream teacher projection; step 3 must supply the actual policy
-            # normalization/head. A pretrained draft head can differ from policy.
-            aligned_target_logits = self.compute_logits(aligned_target_hidden).detach()
+            # Only materialize teacher logits at sampled prediction positions.
+            # Neither the normalized policy hidden states nor its head receives draft gradients.
+            with torch.no_grad():
+                aligned_target_logits = F.linear(
+                    aligned_target_hidden.detach(),
+                    target_lm_head_weight.detach()[:vocab_size],
+                    target_lm_head_bias.detach()[:vocab_size] if target_lm_head_bias is not None else None,
+                )
 
         # 10. Build eval mask
         eval_mask = build_eval_mask(
@@ -477,7 +487,7 @@ class DSparkModel(nn.Module):
             )  # [bsz, num_blocks, block_size]
 
         return DSparkForwardOutput(
-            draft_logits=draft_logits,
+            draft_logits=draft_logits[..., :vocab_size],
             target_ids=target_ids,
             eval_mask=eval_mask,
             block_keep_mask=block_keep_mask,
@@ -563,10 +573,21 @@ def build_dspark_config(args, config) -> DSparkConfig:
 
 
 def attach_dspark_model(model, args, config) -> None:
+    from .common import validate_target_layer_ids
+
     dspark_config = build_dspark_config(args, config)
+    if not hasattr(model, "decoder") or not hasattr(model.decoder, "layers"):
+        raise ValueError("DSpark requires a policy with decoder.layers")
+    validate_target_layer_ids(dspark_config.target_layer_ids, len(model.decoder.layers))
+    if getattr(model, "draft_model", None) is not None:
+        raise ValueError("DSpark draft is already attached")
     policy_embed = getattr(model.embedding, "word_embeddings", model.embedding)
     policy_lm_head = getattr(model, "output_layer", None)
-    if policy_lm_head is None or getattr(policy_lm_head, "weight", None) is None:
+    if (
+        getattr(model, "share_embeddings_and_output_weights", False)
+        or policy_lm_head is None
+        or getattr(policy_lm_head, "weight", None) is None
+    ):
         policy_lm_head = policy_embed
     model.draft_model = build_dspark_model(
         dspark_config,
@@ -574,5 +595,7 @@ def attach_dspark_model(model, args, config) -> None:
         policy_lm_head,
         args.dspark_pretrained_model,
     )
+    # Custom providers may already allocate policy on device/in low precision.
+    model.draft_model.to(device=policy_embed.weight.device, dtype=policy_embed.weight.dtype)
     for param in model.draft_model.parameters():
         param.grad_norm_group = "dspark"

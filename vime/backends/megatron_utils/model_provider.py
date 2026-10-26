@@ -251,7 +251,7 @@ def _get_model_provider_func(
     return model_provider
 
 
-def wrap_model_provider_with_freeze(original_provider, args):
+def wrap_model_provider_with_freeze(original_provider, args, role="actor"):
     def wrapped_provider(
         pre_process=True,
         post_process=True,
@@ -268,6 +268,15 @@ def wrap_model_provider_with_freeze(original_provider, args):
 
         model = original_provider(**provider_kwargs)
         freeze_model_params(model, args)
+        if getattr(args, "dspark_enabled", False) and role == "actor":
+            if not (pre_process and post_process):
+                raise ValueError("DSpark requires a complete policy chunk (TP=PP=CP=1)")
+            from vime.backends.megatron_utils.dspark.modeling import attach_dspark_model
+
+            # Freeze the policy before attaching draft and before DDP/optimizer creation.
+            if args.dspark_freeze_policy:
+                model.requires_grad_(False)
+            attach_dspark_model(model, args, model.config)
 
         return model
 
@@ -275,7 +284,7 @@ def wrap_model_provider_with_freeze(original_provider, args):
 
 
 def get_model_provider_func(args, role="actor"):
-    return wrap_model_provider_with_freeze(_get_model_provider_func(args, role), args)
+    return wrap_model_provider_with_freeze(_get_model_provider_func(args, role), args, role)
 
 
 def freeze_model_params(model: GPTModel, args: argparse.Namespace):

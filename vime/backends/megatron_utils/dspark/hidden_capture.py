@@ -5,7 +5,8 @@ Adapted from NeMo RL's ``nemo_rl/models/megatron/draft/hidden_capture.py``.
 During the policy forward pass, forward hooks capture:
     1. Embedding output (input_embeds) — from the policy's embedding layer
     2. Hidden states at ``target_layer_ids`` — concatenated for DSpark's fc projection
-    3. Last layer hidden states — for L_tv / L_conf loss computation
+    3. Last layer hidden states — raw diagnostic output
+    4. Final normalized decoder output — for policy teacher logits
 
 All captured states are gathered to the last pipeline stage (where the draft
 model runs). PP=1 skips the send/recv path entirely.
@@ -13,7 +14,8 @@ model runs). PP=1 skips the send/recv path entirely.
 Key difference from NeMo RL Eagle3:
     - Eagle3 captures ``hidden_states`` (concatenated aux layers) + ``inputs_embeds``
     - DSpark additionally captures ``target_last_hidden_states`` (policy's final layer)
-      because L_tv and L_conf require the policy's prediction at each draft position.
+      and the normalized decoder output, because L_tv and L_conf require the
+      actual policy prediction at each draft position.
 """
 
 import logging
@@ -46,12 +48,15 @@ class CapturedStates:
         inputs_embeds: [seq_len, bsz, hidden] embedding output (not used by
             DSpark training forward, but captured for potential debugging).
         target_last_hidden_states: [seq_len, bsz, hidden] policy's final layer
-            hidden states. Used for L_tv / L_conf computation.
+            hidden states before final normalization (diagnostic only).
+        normalized_hidden_states: [seq_len, bsz, hidden] decoder output after
+            its final norm. Used with the actual policy head for L_tv / L_conf.
     """
 
     target_hidden_states: Tensor | None = None
     inputs_embeds: Tensor | None = None
     target_last_hidden_states: Tensor | None = None
+    normalized_hidden_states: Tensor | None = None
 
 
 class HiddenStateCapture:
@@ -179,6 +184,10 @@ class HiddenStateCapture:
                     layer.register_forward_hook(self._make_layer_output_hook(f"target_layer_{global_idx}"))
                 )
 
+        # Decoder output includes final normalization, even with the chunked LM-head patch.
+        if self.is_last_stage:
+            self._hooks.append(self._decoder.register_forward_hook(self._make_layer_output_hook("normalized")))
+
         # Last layer hook
         if self._local_last_idx is not None:
             layer = self._decoder.layers[self._local_last_idx]
@@ -217,6 +226,7 @@ class HiddenStateCapture:
             target_hidden_states=target_hidden,
             inputs_embeds=embeds,
             target_last_hidden_states=last_hidden,
+            normalized_hidden_states=self._captured.get("normalized"),
         )
 
     @staticmethod
@@ -335,39 +345,33 @@ class HiddenStateCapture:
         return self._gather_distributed()
 
 
-def forward_with_dspark(model, forward_kwargs, batch, target_layer_ids):
-    """Upstream adapter, not yet connected to the target training loop.
+def forward_with_dspark(model, forward_kwargs, batch, target_layer_ids, *, freeze_policy=False):
+    """Run policy once, then train draft on independent, unpadded samples (TP=PP=CP=1)."""
+    from contextlib import nullcontext
 
-    Migration step 3 must adapt packed samples and policy final normalization/head
-    before using this helper with Qwen3.6. Captured decoder output alone is not
-    the policy's normalized input to its output head.
-    """
-    from megatron.core import tensor_parallel
     from megatron.core.utils import unwrap_model
 
-    capture = HiddenStateCapture(model, target_layer_ids)
-    with capture.capture_context():
-        output_tensor = model(**forward_kwargs)
+    from .training import make_dspark_batch, policy_output_head
 
-    captured = capture.get_captured_states()
     policy_model = unwrap_model(model)
     draft_model = getattr(policy_model, "draft_model", None)
-    if draft_model is None or captured.target_hidden_states is None:
-        return output_tensor, None, None
-
-    def batch_first(hidden_states):
-        if hidden_states is None:
-            return None
-        if policy_model.config.sequence_parallel:
-            hidden_states = tensor_parallel.gather_from_sequence_parallel_region(
-                hidden_states, tensor_parallel_output_grad=False
-            )
-        return hidden_states.transpose(0, 1).contiguous()
-
-    outputs = draft_model(
-        input_ids=batch["tokens"],
-        target_hidden_states=batch_first(captured.target_hidden_states),
-        loss_mask=batch["full_loss_masks"],
-        target_last_hidden_states=batch_first(captured.target_last_hidden_states),
-    )
+    if draft_model is None:
+        raise RuntimeError("DSpark is enabled but the actor has no draft_model")
+    if batch.get("multimodal_train_inputs"):
+        raise ValueError("DSpark training currently supports text-only samples")
+    if freeze_policy and any(
+        p.requires_grad for name, p in policy_model.named_parameters() if not name.startswith("draft_model.")
+    ):
+        raise RuntimeError("DSpark freeze-policy must be applied before DDP/optimizer construction")
+    capture = HiddenStateCapture(model, target_layer_ids)
+    with capture.capture_context(), torch.no_grad() if freeze_policy else nullcontext():
+        output_tensor = model(**forward_kwargs)
+    captured = capture.get_captured_states()
+    if any(f"target_layer_{idx}" not in capture._captured for idx in target_layer_ids):
+        raise RuntimeError("DSpark did not capture all requested policy decoder layers")
+    if captured.normalized_hidden_states is None:
+        raise RuntimeError("DSpark requires the policy decoder output after final normalization")
+    draft_batch = make_dspark_batch(batch, captured.target_hidden_states, captured.normalized_hidden_states)
+    weight, bias = policy_output_head(policy_model)
+    outputs = draft_model(**draft_batch, target_lm_head_weight=weight, target_lm_head_bias=bias)
     return output_tensor, outputs, draft_model.config

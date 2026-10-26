@@ -278,14 +278,17 @@ def compute_dspark_loss(
     group, world_size = _data_parallel_group_and_size()
     global_denominators = _all_reduce_loss_denominators(loss_terms, world_size=world_size, group=group)
 
-    # Local loss for logging
-    local_ce_loss = loss_terms["ce_loss_num"] / (loss_terms["ce_loss_den"] + 1e-6)
+    # DP-scaled contributions: the reporter averages ranks to recover the
+    # DP-global anchor-weighted mean, including ranks with no valid anchors.
+    local_ce_loss = loss_terms["ce_loss_num"] * world_size / (global_denominators["ce_loss_den"] + 1e-6)
     local_l1_loss = local_ce_loss.new_zeros(())
     if loss_terms["l1_loss_den"].item() > 0:
-        local_l1_loss = loss_terms["l1_loss_num"] / (loss_terms["l1_loss_den"] + 1e-6)
+        local_l1_loss = loss_terms["l1_loss_num"] * world_size / (global_denominators["l1_loss_den"] + 1e-6)
     local_confidence_loss = local_ce_loss.new_zeros(())
     if has_confidence:
-        local_confidence_loss = loss_terms["confidence_loss_num"] / (loss_terms["confidence_loss_den"] + 1e-6)
+        local_confidence_loss = (
+            loss_terms["confidence_loss_num"] * world_size / (global_denominators["confidence_loss_den"] + 1e-6)
+        )
 
     backward_loss = _build_loss(
         loss_terms=loss_terms,
@@ -351,23 +354,34 @@ class DraftLossWrapper:
 
 
 def build_combined_loss_fn(policy_loss_fn, args, batch, num_microbatches, global_batch_size, outputs, config):
+    if getattr(args, "calculate_per_token_loss", False):
+        raise ValueError("DSpark currently requires calculate_per_token_loss=False")
     wrapper = DraftLossWrapper(config)
 
     def combined_loss_fn(logits):
         if args.dspark_freeze_policy:
-            logits = logits.detach()
-        policy_loss, num_elems, metrics = policy_loss_fn(
-            args,
-            batch,
-            num_microbatches,
-            global_batch_size,
-            logits,
-        )
+            # Detaching logits is insufficient for the chunked head: the policy loss
+            # can still access its trainable weight. Skip policy loss entirely.
+            policy_loss = outputs.draft_logits.new_zeros(())
+            num_elems = torch.ones((), device=logits.device)
+            metrics = {"keys": [], "values": torch.zeros(1, device=logits.device)}
+        else:
+            policy_loss, num_elems, metrics = policy_loss_fn(
+                args,
+                batch,
+                num_microbatches,
+                global_batch_size,
+                logits,
+            )
         combined_loss, dspark_metrics = wrapper(policy_loss, outputs)
+        _, dp_size = _data_parallel_group_and_size()
+        # Draft objective: average of the DP-global anchor-weighted mean in each
+        # microbatch. Megatron divides backward loss by num_microbatches. Its
+        # existing reporter sums metric numerators and divides by step GBS.
+        report_scale = global_batch_size / (num_microbatches * dp_size)
         keys = list(dspark_metrics)
-        values = metrics["values"].new_tensor([dspark_metrics[key] for key in keys])
-        metrics["keys"] += keys
-        metrics["values"] = torch.cat((metrics["values"], values))
+        values = metrics["values"].new_tensor([dspark_metrics[key] * report_scale for key in keys])
+        metrics = {"keys": [*metrics["keys"], *keys], "values": torch.cat((metrics["values"], values))}
         return combined_loss, num_elems, metrics
 
     return combined_loss_fn
