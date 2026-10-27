@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import torch
 from torch import nn
@@ -16,6 +16,7 @@ def export_dspark_model_weights(
     model_chunks: Sequence[nn.Module],
     *,
     use_policy_embedding: bool,
+    parameter_source: Mapping[int, torch.Tensor] | None = None,
 ) -> list[tuple[str, torch.Tensor]]:
     """Export draft weights and strip Megatron's vocabulary padding."""
     from megatron.core.utils import unwrap_model
@@ -35,6 +36,11 @@ def export_dspark_model_weights(
     padded_vocab_size = getattr(config, "vocab_size", 0) or 0
 
     def strip_vocab_padding(name: str, tensor: torch.Tensor) -> torch.Tensor:
+        if parameter_source is not None:
+            source = parameter_source.get(id(tensor))
+            if source is None or source.shape != tensor.shape or source.dtype != tensor.dtype:
+                raise RuntimeError(f"Missing or incompatible actor snapshot for DSpark parameter: {name}")
+            tensor = source
         if tensor.device.type == "meta":
             raise RuntimeError(f"DSpark export requires resident weights: {name}")
         if tensor.numel():
@@ -78,3 +84,19 @@ def _get_policy_embedding(policy_model: nn.Module) -> torch.nn.Parameter | None:
     if embed is None:
         return None
     return getattr(embed, "word_embeddings", embed).weight
+
+
+def export_dspark_actor_weights(args, model_chunks, actor_weights):
+    """Read the latest actor CPU snapshot without touching offloaded parameter storage."""
+    from ..update_weight.common import named_params_and_buffers
+
+    sources = {
+        id(param): actor_weights[name]
+        for name, param in named_params_and_buffers(args, model_chunks, convert_to_global_name=True)
+        if name in actor_weights
+    }
+    return export_dspark_model_weights(
+        model_chunks,
+        use_policy_embedding=False,
+        parameter_source=sources,
+    )

@@ -114,6 +114,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 self._weight_offloader = NPUWeightOffloader(
                     release_param_buffer=release_param_buffer,
                     param_restorer=param_restorer,
+                    release_unbuffered_params=role == "actor" and getattr(args, "dspark_enabled", False),
                 )
                 logger.info(
                     "NPU weight offloader initialised (role=%s, shared_rollout=%s, release_param_buffer=%s)",
@@ -167,7 +168,14 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.sleep()
             return start_rollout_id
 
-        self.weights_backuper = TensorBackuper.create(
+        if getattr(args, "dspark_enabled", False):
+            from .dspark.lifecycle import DSparkTensorBackuper
+
+            def create_backuper(source_getter, single_tag):
+                return DSparkTensorBackuper(source_getter)
+        else:
+            create_backuper = TensorBackuper.create
+        self.weights_backuper = create_backuper(
             source_getter=lambda: named_params_and_buffers(
                 self.args,
                 self.model,
@@ -212,6 +220,15 @@ class MegatronTrainRayActor(TrainRayActor):
             model_name=type(self.hf_config).__name__.lower() if self.args.model_name is None else self.args.model_name,
             quantization_config=getattr(self.hf_config, "quantization_config", None),
         )
+
+        if getattr(args, "dspark_enabled", False):
+            from .dspark.export import export_dspark_actor_weights
+
+            self.weight_updater.draft_weights_getter = lambda: export_dspark_actor_weights(
+                self.args, self.model, self.weights_backuper.get("actor")
+            )
+            # Loading reference/old checkpoints above may have changed the policy.
+            self._switch_model("actor")
 
         # empty cache after initialization
         clear_memory()
@@ -785,17 +802,23 @@ class MegatronTrainRayActor(TrainRayActor):
             old_ckpt_step = self.args.ckpt_step
             self.args.ckpt_step = self.args.opd_teacher_ckpt_step
 
-        _, _ = load_checkpoint(
-            self.model,
-            None,
-            None,
-            checkpointing_context={},
-            skip_load_to_model_and_opt=False,
-        )
-        self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune = old_args
-
-        if old_ckpt_step is not None:
-            self.args.ckpt_step = old_ckpt_step
+        try:
+            load_checkpoint(
+                self.model,
+                None,
+                None,
+                checkpointing_context={},
+                skip_load_to_model_and_opt=False,
+                policy_only=getattr(self.args, "dspark_enabled", False),
+            )
+        finally:
+            self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune = old_args
+            # Restore None as well: a reference-specific step must not leak into actor resumes.
+            if model_tag in ("ref", "teacher"):
+                if (model_tag == "ref" and self.args.ref_ckpt_step is not None) or (
+                    model_tag == "teacher" and self.args.opd_teacher_ckpt_step is not None
+                ):
+                    self.args.ckpt_step = old_ckpt_step
 
         self.weights_backuper.backup(model_tag)
         self._active_model_tag = model_tag

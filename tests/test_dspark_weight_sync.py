@@ -284,6 +284,7 @@ def load_sync_module(monkeypatch):
 
     namespace = {
         "logging": logging,
+        "torch": torch,
         "ray": SimpleNamespace(get=lambda refs: refs),
         "dist": SimpleNamespace(get_rank=lambda: 0, get_world_size=lambda group=None: 1, all_gather_object=gather),
         "get_gloo_group": lambda: None,
@@ -297,9 +298,12 @@ def load_sync_module(monkeypatch):
     return module
 
 
+@pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("kinds", [("ipc",), ("hccl",), ("ipc", "hccl")])
 @pytest.mark.parametrize("fail", [None, "vime_dspark_update_weights", "vime_dspark_finish_weight_update"])
-def test_policy_then_draft_transaction_routes_writes_and_commits_once(draft_config, monkeypatch, kinds, fail):
+def test_policy_then_draft_transaction_routes_writes_and_commits_once(
+    draft_config, monkeypatch, kinds, fail, snapshot
+):
     module = load_sync_module(monkeypatch)
     trace = []
     endpoints = [
@@ -317,6 +321,12 @@ def test_policy_then_draft_transaction_routes_writes_and_commits_once(draft_conf
         weights_getter=lambda: {},
         _hf_weight_iterator=SimpleNamespace(get_hf_weight_chunks=lambda weights: iter([policy_weights])),
     )
+
+    if snapshot:
+        weights = [(n, p.detach().clone()) for n, p in policy.draft_model.named_parameters()]
+        updater.draft_weights_getter = lambda: weights
+        # Exercise the staging branch on CPU; NPU IPC/HCCL remain runtime acceptance items.
+        module.run_dspark_weight_sync.__globals__["_draft_transfer_device"] = lambda: torch.device("cpu")
 
     def send(chunk):
         for endpoint in endpoints:

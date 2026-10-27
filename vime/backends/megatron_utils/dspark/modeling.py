@@ -510,8 +510,9 @@ def build_dspark_model(
         policy_lm_head: policy's lm_head layer (for weight sharing)
         pretrained_model_path: Optional path to pre-trained DSpark safetensors
             file. If provided, backbone weights are loaded from this file
-            instead of random init. embed_tokens/lm_head are always copied
-            from the policy model.
+            instead of random init, including its embed_tokens/lm_head. Without
+            this file, policy-only bootstrap refreshes the frozen heads after
+            loading the policy checkpoint.
     Returns:
         DSparkModel (not yet attached to policy chunk)
     """

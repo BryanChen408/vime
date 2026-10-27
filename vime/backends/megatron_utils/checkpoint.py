@@ -5,7 +5,7 @@ from pathlib import Path
 
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
-from megatron.training.checkpointing import save_checkpoint
+from megatron.training.checkpointing import save_checkpoint as _save_checkpoint_megatron
 from megatron.training.global_vars import get_args
 
 from vime.utils import megatron_bridge_utils
@@ -94,7 +94,9 @@ logger = logging.getLogger(__name__)
 __all__ = ["save_checkpoint"]
 
 
-def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
+def load_checkpoint(
+    ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt, *, policy_only=False
+):
     # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
     load_path = args.load
@@ -117,13 +119,16 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                 f"该校验验的是 bridge 的 HF↔megatron GDN 映射,即产出此 torch_dist 的同一套转换逻辑。",
                 flush=True,
             )
-        return _load_checkpoint_megatron(
-            ddp_model=ddp_model,
-            optimizer=optimizer,
-            opt_param_scheduler=opt_param_scheduler,
-            checkpointing_context=checkpointing_context,
-            skip_load_to_model_and_opt=skip_load_to_model_and_opt,
-        )
+        from .dspark.checkpoint import dspark_checkpoint_context
+
+        with dspark_checkpoint_context(ddp_model, args, policy_only=policy_only):
+            return _load_checkpoint_megatron(
+                ddp_model=ddp_model,
+                optimizer=optimizer,
+                opt_param_scheduler=opt_param_scheduler,
+                checkpointing_context=checkpointing_context,
+                skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+            )
     else:
         return _load_checkpoint_hf(
             ddp_model=ddp_model,
@@ -131,6 +136,16 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             args=args,
             load_path=load_path,
         )
+
+
+def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, **kwargs):
+    from .dspark.checkpoint import draft_owners, validate_checkpoint_format
+
+    if draft_owners(model):
+        validate_checkpoint_format(get_args())
+    # Megatron recursively includes draft_model and its optimizer shards in the
+    # same torch_dist checkpoint; no separate, potentially out-of-step sidecar.
+    return _save_checkpoint_megatron(iteration, model, optimizer, opt_param_scheduler, **kwargs)
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:

@@ -3,8 +3,10 @@
 import logging
 
 import ray
+import torch
 import torch.distributed as dist
 
+from vime.utils.common import is_npu
 from vime.utils.distributed_utils import get_gloo_group
 from vime.utils.misc import chunk_named_params_by_size
 
@@ -70,8 +72,12 @@ def run_dspark_weight_sync(updater, send_chunk, engines):
 
         _phase(validate_layout, "configuration", group)
         weights = _phase(
-            lambda: export_dspark_model_weights(
-                updater.model, use_policy_embedding=not updater.args.dspark_pretrained_model
+            lambda: (
+                updater.draft_weights_getter()
+                if hasattr(updater, "draft_weights_getter")
+                else export_dspark_model_weights(
+                    updater.model, use_policy_embedding=not updater.args.dspark_pretrained_model
+                )
             ),
             "draft source validation",
             group,
@@ -96,8 +102,17 @@ def run_dspark_weight_sync(updater, send_chunk, engines):
         _send_chunks(updater._hf_weight_iterator.get_hf_weight_chunks(local_weights), send_chunk, group, "policy")
         _phase(lambda: call_all("finish_weight_update"), "policy finish", group)
         _phase(lambda: call_all("start_draft_weight_update", manifest=manifest), "draft start", group)
+        # Stage one bucket at a time, without restoring or rebinding model parameters.
+        if hasattr(updater, "draft_weights_getter"):
+            device = _phase(_draft_transfer_device, "draft transfer device", group)
+            draft_chunks = (
+                [(name, tensor.to(device=device).contiguous()) for name, tensor in chunk]
+                for chunk in chunk_named_params_by_size(weights, chunk_size=updater.args.update_weight_buffer_size)
+            )
+        else:
+            draft_chunks = chunk_named_params_by_size(weights, chunk_size=updater.args.update_weight_buffer_size)
         _send_chunks(
-            chunk_named_params_by_size(weights, chunk_size=updater.args.update_weight_buffer_size),
+            draft_chunks,
             send_chunk,
             group,
             "draft",
@@ -127,3 +142,9 @@ def run_dspark_weight_sync(updater, send_chunk, engines):
                 except Exception:
                     logger.exception("Could not abort DSpark session; engine restart is required")
         raise
+
+
+def _draft_transfer_device():
+    if is_npu():
+        return torch.device("npu", torch.npu.current_device())
+    return torch.device("cuda", torch.cuda.current_device())

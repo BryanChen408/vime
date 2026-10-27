@@ -83,6 +83,9 @@ def validate_dspark_args(args):
     if getattr(args, "fp8", None) or getattr(args, "fp8_param_gather", False):
         raise ValueError("DSpark training currently supports FP32/BF16 policy weights, not FP8")
 
+    if getattr(args, "ckpt_format", "torch_dist") != "torch_dist":
+        raise ValueError("DSpark training checkpoints currently require --ckpt-format torch_dist")
+
     if getattr(args, "megatron_to_hf_mode", "raw") != "raw":
         raise ValueError("DSpark weight synchronization currently requires --megatron-to-hf-mode raw")
 

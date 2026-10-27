@@ -72,6 +72,7 @@ class NPUWeightOffloader:
         self,
         release_param_buffer: bool | None = None,
         param_restorer: Callable[[], None] | None = None,
+        release_unbuffered_params: bool = False,
     ) -> None:
         """Create a Megatron flat-buffer offloader.
 
@@ -85,7 +86,14 @@ class NPUWeightOffloader:
                 of allocating another model-sized pinned CPU copy. Actor workers
                 pass their ``TensorBackuper`` restore operation; callers without
                 such a backup retain the legacy private-backup behavior.
+            release_unbuffered_params: Also release storages of parameters outside
+                DDP buffers (for example frozen policy/draft heads). Requires the
+                external restorer to cover every named parameter. Effective only
+                when parameter offload is enabled; tensor objects remain intact.
         """
+        if release_unbuffered_params and param_restorer is None:
+            raise ValueError("Unbuffered parameter offload requires an external parameter restorer")
+        self._release_unbuffered_params = release_unbuffered_params
         self._release_param_buffer = release_param_buffer
         self._param_restorer = param_restorer
         self._saved: dict[tuple[int, str], _SavedEntry] = {}
@@ -122,6 +130,22 @@ class NPUWeightOffloader:
         offload_param = self.release_param_buffer
         attrs = ("grad_data", "param_data") if offload_param else ("grad_data",)
 
+        # Frozen DSpark/policy parameters may be absent from every DDP flat buffer.
+        # Capture storage identities before resizing; deduplicate tied parameters.
+        unbuffered = []
+        if offload_param and self._release_unbuffered_params:
+            seen_storages = {
+                flat.untyped_storage()._cdata
+                for buf in _iter_ddp_buffers(model)
+                for attr in ("param_data", "grad_data")
+                if isinstance(flat := getattr(buf, attr, None), torch.Tensor)
+            }
+            for param in _iter_model_parameters(model):
+                storage_id = param.untyped_storage()._cdata
+                if param.numel() and storage_id not in seen_storages:
+                    seen_storages.add(storage_id)
+                    unbuffered.append(param)
+
         total_bytes = 0
         count = 0
         for buf in _iter_ddp_buffers(model):
@@ -150,6 +174,15 @@ class NPUWeightOffloader:
                 total_bytes += size
                 count += 1
 
+        for param in unbuffered:
+            storage = param.untyped_storage()
+            size = storage.nbytes()
+            if size:
+                self._saved[(id(param), "unbuffered_param")] = (size, None)
+                storage.resize_(0)
+                total_bytes += size
+                count += 1
+
         torch.npu.empty_cache()
 
         self._offloaded_bytes = total_bytes
@@ -168,6 +201,7 @@ class NPUWeightOffloader:
             )
         return total_bytes
 
+    @torch.no_grad()
     def onload(
         self,
         model: torch.nn.Module | Sequence[torch.nn.Module],
@@ -186,6 +220,12 @@ class NPUWeightOffloader:
                 key = (id(buf), attr)
                 if key in self._saved and isinstance(flat, torch.Tensor):
                     current[key] = flat
+
+        if self._release_unbuffered_params:
+            for param in _iter_model_parameters(model):
+                key = (id(param), "unbuffered_param")
+                if key in self._saved:
+                    current[key] = param
 
         missing = self._saved.keys() - current.keys()
         if missing:
@@ -279,3 +319,9 @@ def _iter_ddp_buffers(model: torch.nn.Module | Sequence[torch.nn.Module]):
                 if buf is not None and id(buf) not in seen:
                     seen.add(id(buf))
                     yield buf
+
+
+def _iter_model_parameters(model):
+    chunks = model if isinstance(model, (list, tuple)) else [model]
+    for chunk in chunks:
+        yield from chunk.parameters()
