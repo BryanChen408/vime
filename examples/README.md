@@ -4,6 +4,8 @@ These examples provide concrete examples to leverage vime in your own RL workflo
 
 ## Directory Structure
 
+- **[dspark](./dspark)**: Qwen3.6 DSpark online draft training on colocated Ascend NPUs, with configuration/dependency preflight and checkpoint resume instructions. Real NPU end-to-end validation is pending.
+
 - **[coding_agent_rl](./coding_agent_rl)**: End-to-end SWE coding-agent RL: a real coding agent (claude-code) edits code in a per-sample sandbox, and the resulting `git diff` is graded against the dataset's test harness.
 - **[fully_async](./fully_async)**: Demonstrates fully asynchronous rollout generation for higher efficiency.
 - **[geo3k_vlm](./geo3k_vlm)**: Training VLMs on a single-turn reasoning task using GRPO on the GEO3K dataset.
