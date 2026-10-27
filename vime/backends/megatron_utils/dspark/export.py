@@ -35,6 +35,14 @@ def export_dspark_model_weights(
     padded_vocab_size = getattr(config, "vocab_size", 0) or 0
 
     def strip_vocab_padding(name: str, tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.device.type == "meta":
+            raise RuntimeError(f"DSpark export requires resident weights: {name}")
+        if tensor.numel():
+            last_element = tensor.storage_offset() + sum(
+                (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+            )
+            if (last_element + 1) * tensor.element_size() > tensor.untyped_storage().nbytes():
+                raise RuntimeError(f"DSpark weight storage is offloaded: {name}; restore it before export")
         if (
             name in VOCAB_PARAMETER_NAMES
             and padded_vocab_size > org_vocab_size > 0

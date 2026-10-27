@@ -83,6 +83,9 @@ def validate_dspark_args(args):
     if getattr(args, "fp8", None) or getattr(args, "fp8_param_gather", False):
         raise ValueError("DSpark training currently supports FP32/BF16 policy weights, not FP8")
 
+    if getattr(args, "megatron_to_hf_mode", "raw") != "raw":
+        raise ValueError("DSpark weight synchronization currently requires --megatron-to-hf-mode raw")
+
     metadata = {}
     draft = {}
     checkpoint_path = getattr(args, "dspark_pretrained_model", None)

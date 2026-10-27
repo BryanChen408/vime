@@ -461,3 +461,23 @@ def test_capture_vllm_param_attrs_skips_tensor_transpose_properties(upw_vllm):
 
     assert attrs["weight_loader"] is model.weight.weight_loader
     assert not {"T", "H", "mT", "mH"}.intersection(attrs)
+
+
+def test_dspark_branch_delegates_both_engine_sets(upw_vllm, monkeypatch):
+    obj = _make_instance(upw_vllm)
+    obj.args.dspark_enabled = True
+    obj.rollout_engines = [object()]
+    obj.distributed_rollout_engines = [object()]
+    chunks = [("draft.fc.weight", torch.ones(2))]
+    sent = []
+    obj._send_hf_params = lambda chunk: (sent.append(chunk) or [], [])
+    module = types.ModuleType("vime.backends.megatron_utils.update_weight.dspark_sync")
+    def run(updater, send_chunk, engines):
+        assert updater is obj
+        assert engines == obj.rollout_engines + obj.distributed_rollout_engines
+        send_chunk(chunks)
+    module.run_dspark_weight_sync = run
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(upw_vllm, "_device_module", lambda: types.SimpleNamespace(ipc_collect=lambda: None))
+    obj.update_weights()
+    assert sent == [chunks]

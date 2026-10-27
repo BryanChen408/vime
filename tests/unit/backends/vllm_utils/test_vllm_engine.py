@@ -815,3 +815,18 @@ def test_build_vllm_cmd_no_dp_flags_when_off(vllm_args):
     server_args = mod._compute_server_args(vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000)
     cmd, _ = mod.build_vllm_cmd_and_env(server_args)
     assert not any(isinstance(c, str) and c.startswith("--data-parallel-") for c in cmd)
+
+
+@pytest.mark.parametrize("colocated", [False, True])
+def test_dspark_launch_installs_required_worker_extension(vllm_args, monkeypatch, colocated):
+    monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
+    vllm_args.dspark_enabled = True
+    vllm_args.colocate = colocated
+    server_args = mod._compute_server_args(vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000)
+    server_args["colocated"] = colocated
+    cmd, env = mod.build_vllm_cmd_and_env(server_args)
+    extension = cmd[cmd.index("--worker-extension-cls") + 1]
+    expected = "vLLMColocateWorkerExtension" if colocated else "DSparkWeightUpdateWorkerMixin"
+    assert extension.endswith(expected)
+    assert env["VLLM_ALLOW_INSECURE_SERIALIZATION"] == "1"
+    assert "PYTHONPATH" in env

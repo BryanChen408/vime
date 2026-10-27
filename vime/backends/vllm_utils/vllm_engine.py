@@ -23,6 +23,7 @@ import cloudpickle
 import requests
 
 from vime.backends.vllm_utils.arguments import SKIPPED_DESTS, get_vllm_cli_action_table
+from vime.backends.vllm_utils.dspark_weight_update import DSparkEngineWeightSyncMixin
 from vime.ray.ray_actor import RayActor
 from vime.utils.http_utils import get_host_info
 from vime.utils.common import is_npu
@@ -477,7 +478,7 @@ def build_vllm_subprocess_env(server_args: dict[str, Any]) -> dict[str, str]:
         env["VLLM_BATCH_INVARIANT"] = "1"
     if getattr(args, "vllm_allow_long_max_model_len", False):
         env["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
-    if getattr(args, "colocate", False):
+    if getattr(args, "colocate", False) or getattr(args, "dspark_enabled", False):
         import vime
 
         vime_root = os.path.dirname(os.path.dirname(os.path.abspath(vime.__file__)))
@@ -603,11 +604,17 @@ def build_vllm_cmd_and_env(server_args: dict[str, Any]) -> tuple[list[str], dict
     worker_type = server_args.get("worker_type", "regular")
     disagg_backend = getattr(args, "disaggregation_backend", "nixl")
 
-    if _colocated_engine and "--worker-extension-cls" not in cmd:
-        cmd += [
-            "--worker-extension-cls",
-            "vime.backends.megatron_utils.update_weight.update_weight_from_tensor.vLLMColocateWorkerExtension",
-        ]
+    dspark_extension = (
+        "vime.backends.megatron_utils.update_weight.update_weight_from_tensor.vLLMColocateWorkerExtension"
+        if _colocated_engine
+        else "vime.backends.vllm_utils.dspark_weight_update.DSparkWeightUpdateWorkerMixin"
+    )
+    if (_colocated_engine or getattr(args, "dspark_enabled", False)) and "--worker-extension-cls" not in cmd:
+        cmd += ["--worker-extension-cls", dspark_extension]
+    if getattr(args, "dspark_enabled", False):
+        extension = cmd[cmd.index("--worker-extension-cls") + 1]
+        if extension != dspark_extension:
+            raise ValueError("DSpark requires vime's weight-update worker extension")
 
     if worker_type in ("prefill", "decode") and topology.node_rank == 0:
         if disagg_backend == "mooncake":
@@ -744,7 +751,7 @@ def _wait_server_healthy(base_url: str, process: multiprocessing.Process | None)
         time.sleep(2)
 
 
-class VLLMEngine(RayActor):
+class VLLMEngine(DSparkEngineWeightSyncMixin, RayActor):
     """Ray actor for vLLM OpenAI HTTP rollout (connect or spawn local ``vllm serve``)."""
 
     def __init__(
@@ -991,14 +998,20 @@ class VLLMEngine(RayActor):
         if flush_cache:
             self.flush_cache()
 
-        response = self._make_request(
-            "collective_rpc",
-            {"method": "update_weights_chunk", "kwargs": {"update_info": payload}},
-        )
-        if weight_version is not None:
+        state = getattr(self, "_dspark_transaction", None)
+        if state:
+            self._dspark_record_weight_version(weight_version)
+        if state and state["target"] == "draft":
+            response = self._dspark_rpc("vime_dspark_update_weights", update_info=payload)
+        else:
+            response = self._make_request(
+                "collective_rpc",
+                {"method": "update_weights_chunk", "kwargs": {"update_info": payload}},
+            )
+        if not state and weight_version is not None:
             self._weight_version = str(weight_version)
         return response
-    
+
     def update_weights_chunk(self, update_info: dict) -> dict:
         """POST ``/update_weights_chunk`` with a single named-tensor chunk.
 
@@ -1169,6 +1182,11 @@ class VLLMEngine(RayActor):
         logger.info("[WSYNC-DBG] start_weight_update entry rank=%s node_rank=%s http_base=%s ckpt=%s",
                     getattr(self, "rank", "?"), getattr(self, "node_rank", "?"),
                     self._http_base(), is_checkpoint_format)
+        state = getattr(self, "_dspark_transaction", None)
+        if state:
+            if state["target"] is not None or state["policy_done"]:
+                raise RuntimeError("Invalid DSpark policy update order")
+            state["target"] = "policy"
         return self._make_request("start_weight_update", {"is_checkpoint_format": is_checkpoint_format})
 
     def finish_weight_update(self) -> dict:
@@ -1178,7 +1196,17 @@ class VLLMEngine(RayActor):
         ``update_weights_from_tensor`` (the IPC data-carrying RPC), matching slime's
         single-RPC version-with-data semantics.
         """
-        return self._make_request("finish_weight_update", {})
+        state = getattr(self, "_dspark_transaction", None)
+        if state and state["target"] == "draft":
+            response = self._dspark_rpc("vime_dspark_finish_weight_update")
+            state["draft_done"] = True
+        else:
+            response = self._make_request("finish_weight_update", {})
+            if state:
+                state["policy_done"] = True
+        if state:
+            state["target"] = None
+        return response
 
     def check_weights(self, action: str):
         """No vLLM ``weights_checker`` route; return a placeholder dict."""
@@ -1231,8 +1259,7 @@ class VLLMEngine(RayActor):
         Payload matches vLLM NCCL weight transfer (see upstream rlhf_http_nccl example).
         """
         del group_name
-        if weight_version is not None:
-            self._weight_version = str(weight_version)
+        self._dspark_record_weight_version(weight_version)
         if flush_cache:
             self.flush_cache()
         dtype_names = [str(d).replace("torch.", "") for d in dtypes]
@@ -1242,6 +1269,9 @@ class VLLMEngine(RayActor):
             "shapes": [list(s) for s in shapes],
             "packed": bool(packed),
         }
+        state = getattr(self, "_dspark_transaction", None)
+        if state and state["target"] == "draft":
+            return self._dspark_rpc("vime_dspark_update_weights", update_info=update_info)
         return self._post_vllm_update_weights_http(update_info)
 
     def update_weights_from_disk(self, model_path: str, load_format: str | None = None):
@@ -1278,6 +1308,8 @@ class VLLMEngine(RayActor):
 
     def continue_generation(self):
         """``POST /resume`` to continue generation after pause."""
+        if getattr(self, "_dspark_transaction", None) or getattr(self, "_dspark_sync_failed", False):
+            raise RuntimeError("DSpark sync is incomplete/failed; generation must remain paused")
         logger.info("[WSYNC-DBG] continue_generation called node_rank=%s", self.node_rank)
         if self.node_rank != 0:
             return None

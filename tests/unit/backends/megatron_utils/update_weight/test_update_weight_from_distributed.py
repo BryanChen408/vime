@@ -622,3 +622,24 @@ def test_cuda_sync_once_after_all_buckets_not_per_bucket(upw):
     sync_src = inspect.getsource(upw.UpdateWeightFromDistributed.update_weights)
     assert "torch.cuda.synchronize" not in send_src
     assert "torch.cuda.synchronize" in sync_src
+
+
+def test_dspark_branch_sends_draft_and_releases_lock_on_error(upw, monkeypatch):
+    obj = _make_instance(upw)
+    obj.args.dspark_enabled = True
+    obj._is_pp_src_rank = True
+    obj._group_name = "test"
+    obj._model_update_groups = object()
+    obj.rollout_engines = [RecordingEngine()]
+    obj.rollout_engine_lock = RecordingLock()
+    obj._use_vllm_packed = lambda: False
+    obj.weight_version = 1
+    module = types.ModuleType("vime.backends.megatron_utils.update_weight.dspark_sync")
+    module.run_dspark_weight_sync = lambda updater, send_chunk, engines: send_chunk(_real_tensors())
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    def fail(*args, **kwargs):
+        raise RuntimeError("send failed")
+    monkeypatch.setattr(upw, "update_weights_from_distributed", fail)
+    with pytest.raises(RuntimeError, match="send failed"):
+        obj.update_weights()
+    assert len(obj.rollout_engine_lock.release.calls) == 1

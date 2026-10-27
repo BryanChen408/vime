@@ -27,6 +27,7 @@ from megatron.core import mpu
 from ray import ObjectRef
 from ray.actor import ActorHandle
 
+from vime.backends.vllm_utils.dspark_weight_update import DSparkWeightUpdateWorkerMixin
 from vime.utils.distributed_utils import get_gloo_group
 
 from .hf_weight_iterator_base import HfWeightIteratorBase
@@ -368,6 +369,22 @@ class UpdateWeightFromTensor:
         """
         version++, flush caches, process buckets. Progress on rank 0.
         """
+        if getattr(self.args, "dspark_enabled", False):
+            from .dspark_sync import run_dspark_weight_sync
+
+            def send_chunk(chunk):
+                refs, tensors = self._send_hf_params(chunk)
+                ray.get(refs)
+                del tensors
+                _device_module().ipc_collect()
+
+            run_dspark_weight_sync(
+                self,
+                send_chunk,
+                list(self.rollout_engines) + list(self.distributed_rollout_engines),
+            )
+            return
+
         self.weight_version += 1
 
         # 混合分发:pause/flush/continue 与会话管理必须同时覆盖共卡(IPC)与远程(HCCL)
@@ -663,7 +680,7 @@ def _restore_vllm_param_attrs(model, captured: dict[str, dict[str, object]] | No
     return patched
 
 
-class vLLMColocateWorkerExtension:
+class vLLMColocateWorkerExtension(DSparkWeightUpdateWorkerMixin):
     """vLLM ``--worker-extension-cls`` entry for colocated IPC weight sync."""
 
     def __new__(cls, **kwargs):

@@ -91,7 +91,7 @@ class UpdateWeightFromDistributed:
                 model_name=model_name,
                 quantization_config=quantization_config,
             )
-            if args.megatron_to_hf_mode == "bridge"
+            if args.megatron_to_hf_mode == "bridge" or getattr(args, "dspark_enabled", False)
             else None
         )
 
@@ -144,6 +144,30 @@ class UpdateWeightFromDistributed:
         """
         Pause → flush → _send_weights → continue. Progress on PP source.
         """
+        if getattr(self.args, "dspark_enabled", False):
+            from .dspark_sync import run_dspark_weight_sync
+
+            def send_chunk(chunk):
+                if not self._is_pp_src_rank:
+                    return
+                while not ray.get(self.rollout_engine_lock.acquire.remote()):
+                    time.sleep(0.1)
+                try:
+                    refs = update_weights_from_distributed(
+                        self._group_name,
+                        self._model_update_groups,
+                        self.weight_version,
+                        self.rollout_engines,
+                        chunk,
+                        packed=self._use_vllm_packed(),
+                    )
+                    ray.get(refs)
+                finally:
+                    ray.get(self.rollout_engine_lock.release.remote())
+
+            run_dspark_weight_sync(self, send_chunk, self.rollout_engines)
+            return
+
         self.weight_version += 1
 
         logger.info("[WSYNC-DBG] update_weights ENTRY rank=%d is_pp_src=%s wv=%d n_engines=%d",
@@ -255,7 +279,7 @@ class UpdateWeightFromDistributed:
         buffer_size = 0
         buffer: list[tuple[str, torch.Tensor]] = []
         for name, param in named_params_and_buffers(self.args, self.model):
-            if ".experts." in name:
+            if "draft_model" in name.split(".") or ".experts." in name:
                 continue
             param = all_gather_param(name, param)
             if not self._is_pp_src_rank:
