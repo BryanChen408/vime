@@ -1,5 +1,6 @@
 """Compare rank-local sampled parameters and response-aligned replay evidence."""
 import argparse
+from bisect import bisect_right
 import json
 from pathlib import Path
 import torch
@@ -21,6 +22,18 @@ def load(p):return torch.load(p,map_location='cpu',weights_only=False)
 
 def compare(left,right):
     result={'left':str(left),'right':str(right),'initial':{},'updates':{},'tis':{}}
+    # CP changes how many samples fit in one microbatch. Read the recorded
+    # schedule instead of assuming eight microbatches per rollout.
+    boundaries=[]
+    for rollout in [0,1]:
+        counts=[]
+        for root in [left,right]:
+            schedule=load(root/f'train_{rollout}_0.pt')['rollout_data']['num_microbatches']
+            counts.append(sum(int(n) for n in schedule))
+        if counts[0] != counts[1] or counts[0] <= 0:
+            raise ValueError('Incompatible microbatch schedules')
+        boundaries.append((boundaries[-1] if boundaries else 0)+counts[0])
+    result['microbatch_boundaries']=boundaries
     if len(list((left/'params').glob('initial_rank*.pt'))) != 16:
         raise ValueError('Expected 16 initial rank snapshots')
     initial=[]
@@ -48,9 +61,10 @@ def compare(left,right):
     for p in sorted((left/'tis').glob('*.pt')):
         a,b=load(p),load(right/'tis'/p.name)
         if a['sample_token_sha256']!=b['sample_token_sha256']:raise ValueError('Token sequence mismatch')
-        # This fixture has eight trajectories, one microbatch each, per rollout.
         # Older evidence writers leave curr_iteration at zero across rollouts.
-        step_pairs=by_step.setdefault(a['microbatch_index']//8,[[],[],[]])
+        if a['microbatch_index'] != b['microbatch_index'] or a['microbatch_index'] >= boundaries[-1]:
+            raise ValueError('Invalid microbatch evidence index')
+        step_pairs=by_step.setdefault(bisect_right(boundaries,a['microbatch_index']),[[],[],[]])
         for x,y,r,mask in zip(a['current_log_probs'],b['current_log_probs'],a['rollout_log_probs'],a['local_loss_masks'],strict=True):
             mask=mask.bool();pairs.append((x[mask],y[mask]));mismatch_a.append((r[mask],x[mask]));mismatch_b.append((r[mask],y[mask]))
             step_pairs[0].append((x[mask],y[mask]));step_pairs[1].append((r[mask],x[mask]));step_pairs[2].append((r[mask],y[mask]))

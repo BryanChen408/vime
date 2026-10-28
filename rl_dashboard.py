@@ -1576,6 +1576,8 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
   <div class=sechead><span class=secbadge>生成 / Rollout</span></div>
   <div class=grid>
     <div class=card><h2>序列长度 · 每 session 均值 · K tokens(整段 prompt→结束 / 仅生成)</h2><canvas id=c_len></canvas></div>
+    <div class=card><h2>Response 长度变化 · session 总回复均值</h2><canvas id=c_session_response></canvas><div class=muted style="font-size:11px">每轮 session 累计生成 token 数的均值；不含 prompt。1K = 1024 tokens。</div></div>
+    <div class=card><h2>截断率 · clip_ratio</h2><canvas id=c_clip_ratio></canvas><div class=muted style="font-size:11px">日志 rollout/truncated_ratio，按 rollout 轮次显示（0–1）；不是 PPO 裁剪率，也不是单次回复截断率。缺失数据不补零。</div></div>
     <div class=card><h2>rollout / actor train (h) / staleness</h2><canvas id=c_time></canvas><div class=muted style="font-size:11px">训练耗时包含前向、反向和优化器更新；每轮训练结束后显示。</div></div>
   </div>
 </section>
@@ -1715,6 +1717,8 @@ async function tick(){
  draw('c_grad',[S(T.grad_norm,'#ff9f0a')],{xl:'train step'});
  draw('c_loss',[S(T.loss,'#0a84ff','loss'),S(T.pg_loss,'#bf5af2','pg_loss')],{xl:'train step'});
  draw('c_len',[SK(R.total_len_mean,'#ff9500','整段 total(prompt→结束)'),SK(R.sess_resp_len_mean,'#0a84ff','仅生成 response')],{unit:'K'});
+ draw('c_session_response',[SK(R.sess_resp_len_mean,'#0a84ff','session response 均值')],{unit:'K',min:0});
+ draw('c_clip_ratio',[S(R.truncated,'#ff9500','clip_ratio')],{min:0});
  draw('c_time',[SH(R.rollout_time,'#bf5af2','rollout(h)'),SH(R.actor_train_time,'#ff9500','actor train(h)'),S(R.staleness,'#34c759','staleness')]);
  // Training-reported mismatch metrics; clipping is plotted as a 0–1 fraction.
  const H=m.health||{};

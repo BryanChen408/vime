@@ -718,17 +718,37 @@ def _wait_for_policy_phase(
     transition_id: str,
     *,
     phases: set[str],
-    timeout_seconds: float,
+    timeout_seconds: float | None,
     initial_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    started = time.monotonic()
+    deadline = None if timeout_seconds is None else started + max(0.0, timeout_seconds)
+    next_log = started + 30.0
     payload = initial_payload
     while True:
-        if payload is None:
-            payload = _get_policy_transition(args, transition_id)
-        if str(payload.get("phase")) in phases or time.monotonic() >= deadline:
-            return payload
-        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+        try:
+            if payload is None:
+                payload = _get_policy_transition(args, transition_id)
+        except httpx.RequestError:
+            if deadline is not None:
+                raise
+            # A timed-out query does not prove the durable transition failed.
+            payload = None
+        now = time.monotonic()
+        if payload is not None:
+            phase = str(payload.get("phase"))
+            if phase in phases or (deadline is not None and now >= deadline):
+                return payload
+            if deadline is None and phase != "quiescing":
+                return payload  # The caller validates unexpected/failed states.
+        if deadline is None and now >= next_log:
+            logger.warning(
+                "Waiting for Polar admission confirmation: transition=%s elapsed=%.1fs phase=%s",
+                transition_id, now - started,
+                payload.get("phase") if payload is not None else "transport_error",
+            )
+            next_log = now + 30.0
+        time.sleep(1.0 if deadline is None else min(0.2, max(0.0, deadline - now)))
         payload = None
 
 
@@ -936,7 +956,8 @@ def _begin_policy_transition(
             args,
             transition_id,
             phases={"admission_closed", "ready_for_training"},
-            timeout_seconds=_policy_control_timeout(args),
+            # Admission confirmation has no wall-clock deadline; HTTP calls remain bounded.
+            timeout_seconds=None,
             initial_payload=payload,
         )
         _validate_transition_payload(
