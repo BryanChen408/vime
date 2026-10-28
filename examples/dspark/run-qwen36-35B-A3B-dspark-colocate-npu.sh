@@ -6,13 +6,23 @@ set -euo pipefail
 MODE=${1:---preflight}
 if (( $# > 1 )); then echo 'Only one mode is accepted; configure via environment variables.' >&2; exit 2; fi
 case "$MODE" in
-  --config-only|--preflight|--print-command|--run) ;;
-  *) echo "Usage: $0 [--config-only|--preflight|--print-command|--run]" >&2; exit 2 ;;
+  --config-only|--preflight|--cpu-preflight|--print-command|--run) ;;
+  *) echo "Usage: $0 [--config-only|--preflight|--cpu-preflight|--print-command|--run]" >&2; exit 2 ;;
 esac
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 VIME_DIR=$(cd -- "${SCRIPT_DIR}/../.." && pwd)
 export VIME_DIR
+# Explicit opt-in to the pinned, isolated inference dependencies.
+if [[ -n ${DSPARK_RUNTIME:-} ]]; then
+  DSPARK_RUNTIME=$(cd -- "$DSPARK_RUNTIME" && pwd)
+  [[ -x "$DSPARK_RUNTIME/vllm/.venv/bin/python" && -f "$DSPARK_RUNTIME/runtime.json" ]] || {
+    echo 'DSPARK_RUNTIME is not prepared; run prepare_runtime.sh first.' >&2; exit 2;
+  }
+  export PYTHON_BIN=${PYTHON_BIN:-$DSPARK_RUNTIME/vllm/.venv/bin/python}
+  export PYTHONPATH="$DSPARK_RUNTIME/vllm:$DSPARK_RUNTIME/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
+fi
 export PYTHON_BIN=${PYTHON_BIN:-python3}
+export VLLM_USE_V2_MODEL_RUNNER=0
 export MEGATRON_DIR=${MEGATRON_DIR:-/workspace/Megatron-LM}
 export MINDSPEED_DIR=${MINDSPEED_DIR:-/workspace/MindSpeed}
 export PYTHONPATH="${VIME_DIR}:${MEGATRON_DIR}:${MINDSPEED_DIR}${PYTHONPATH:+:${PYTHONPATH}}"

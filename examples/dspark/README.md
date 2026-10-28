@@ -2,7 +2,41 @@
 
 本示例将 Qwen3.6-35B-A3B policy 与预训练 DSpark draft 放在同一节点的 8 张 NPU 上，交替进行 rollout、draft 训练和权重同步。默认冻结 policy，可选择联合训练。
 
-**当前状态：代码迁移及 CPU 回归已完成，尚未完成真实 NPU 训练闭环。** 当前本机 `/workspace/vllm-023` 缺少完整 DSpark 注册/模型实现，`vllm-ascend-023` 的 proposer 与其接口尚未配齐。默认预检会报告这些缺口并退出；本示例不会自动安装或修改推理依赖。配置检查通过不代表推理热更新、NPU 显存或大模型 checkpoint 重分片已验收。
+**当前状态：已交付独立推理依赖补丁和无卡预检；真实 NPU 训练闭环仍待验收。** 原 `/workspace/vllm-023` 与 `/workspace/vllm-ascend-023` 保持原样。通过 `DSPARK_RUNTIME` 选择按下述固定基线准备的隔离环境；配置和 CPU 测试通过不能代替 NPU 推理、IPC/HCCL 热更新、显存/offload 或大模型 checkpoint 重分片验收。
+
+## 隔离依赖与无卡检查
+
+在已有 CANN、torch_npu、Ray、Megatron、MindSpeed 环境上准备 Python 源码覆盖层，不升级共享依赖、不编译内核、不启动服务：
+
+```bash
+cd /home/t00972278/vime
+export DSPARK_RUNTIME=/home/t00972278/dspark-runtime
+UV_BIN=/home/t00972278/dspark-runtime/bin/uv bash examples/dspark/prepare_runtime.sh
+bash examples/dspark/run-qwen36-35B-A3B-dspark-colocate-npu.sh --cpu-preflight
+```
+
+`UV_BIN` 也可指向自行安装的 uv；脚本默认使用 `/usr/local/bin/python3.11` 建立继承系统依赖的 `.venv`，匹配本机 CANN 扩展 ABI。可通过 `BASE_PYTHON`、`VLLM_SOURCE`、`ASCEND_SOURCE` 覆盖路径。源仓库 HEAD 必须分别为 `ca4f1b7a595c5266f841e828622c3a59a86ece9f`、`1bcb4a4b926c1ca89d39fb6cf620d13fb8dcbb0e`，具体来源见 `runtime/manifest.json`。
+
+准备脚本只在隔离目录应用 `runtime/*.patch`，校验交付源码 SHA256，并复制同基线的现有 Ascend 编译库及版本文件。Git clone 使用本机共享对象，源 Git 对象库必须保留；这是当前已安装环境上的源码覆盖层，不是通用离线安装包。`runtime.json` 记录来源、源码及编译库校验和；原模型、数据、共享仓库暂存区和共享 Python 包不变。再次执行会校验已有补丁，遇到不匹配修改则退出。
+
+`--cpu-preflight` 先验证训练布局及文件，再隐藏加速卡并禁止 NPU/CUDA 初始化和 `ray.init`，检查真实推理模块、Speculators 转换及 MindSpeed 生产参数解析。它不加载大模型、不连接 Ray。启动脚本通过隔离解释器和 PYTHONPATH 选择补丁；V1 model runner 固定启用。
+
+回归命令（不启动推理服务器）：
+
+```bash
+export PYTHONPATH=/home/t00972278/vime:/workspace/Megatron-LM:/workspace/MindSpeed
+DSPARK_RUNTIME_TESTS=1 OMP_NUM_THREADS=1 VLLM_VERSION=0.23.0 \
+  "$DSPARK_RUNTIME/vllm/.venv/bin/python" -m pytest \
+  tests/test_dspark_inference_runtime.py -q -o addopts=''
+```
+
+完整无卡检查可执行 `DSPARK_RUNTIME=/home/t00972278/dspark-runtime bash examples/dspark/run_cpu_checks.sh`，包含配置预检、训练/同步/checkpoint 回归和推理依赖测试。
+
+纯 CPU 数值回归通过 `tests/dspark_cpu_bootstrap/sitecustomize.py` 恢复 PyTorch CPU optimizer/checkpoint 行为，并拦截 NPU/CUDA/Ray 初始化；这些设置也传给 Gloo/checkpoint 子进程。编排单测的 NPU 存在标志是模拟值，不代表有空闲卡。真实依赖预检及推理 loader 测试使用另外的进程，不使用该模拟标志。请勿把这个测试专用 PYTHONPATH 用于实际训练。
+
+推理测试使用真实训练导出、vLLM 参数构造和加载器，验证 TP1/TP8 分片及两轮逐参数更新；硬件 attention 使用无运算替身，并未执行 NPU attention/collective。confidence 参数会加载并同步，但现有 Ascend proposer 不使用 confidence head 控制草拟长度。支持本迁移的 Qwen3、vanilla Markov、完整词表；不包含 GPU V2/DeepSeek DSpark 或其他 Markov 变体。
+
+有卡后启动专用 Ray head 时也须使用 `"$DSPARK_RUNTIME/vllm/.venv/bin/python" -m ray.scripts.scripts start ...`，并保留相同 `DSPARK_RUNTIME` 和 `PYTHONPATH`；仅改 driver 解释器而使用旧 Ray head 不能保证 worker 依赖一致。
 
 ## 模型和运行配置
 
@@ -74,7 +108,8 @@ bash examples/dspark/run-qwen36-35B-A3B-dspark-colocate-npu.sh --run
 
 | 变量 | 默认值 / 含义 |
 | --- | --- |
-| `PYTHON_BIN` | `python3`，已配置训练及推理依赖的解释器 |
+| `PYTHON_BIN` | 设置 DSPARK_RUNTIME 后默认隔离 `.venv/bin/python`，否则为 `python3` |
+| `DSPARK_RUNTIME` | 显式选择 prepare_runtime.sh 准备的固定基线隔离环境 |
 | `MEGATRON_DIR` / `MINDSPEED_DIR` | `/workspace/Megatron-LM` / `/workspace/MindSpeed`，加入 PYTHONPATH |
 | `MODEL_DIR` / `DSPARK_MODEL` | 上表的 policy HF / draft 目录 |
 | `POLICY_LOAD` | 上表 policy torch_dist 根目录，仅用于首次 finetune |

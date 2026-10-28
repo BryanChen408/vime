@@ -1,0 +1,106 @@
+diff --git a/tests/ut/spec_decode/test_dspark_online.py b/tests/ut/spec_decode/test_dspark_online.py
+new file mode 100644
+index 00000000..af8fe058
+--- /dev/null
++++ b/tests/ut/spec_decode/test_dspark_online.py
+@@ -0,0 +1,34 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++"""CPU checks for independently updated DSpark vocab parameters."""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++
++@pytest.mark.parametrize("method,flag", [
++    ("_maybe_share_embeddings", "has_own_embed_tokens"),
++    ("_maybe_share_lm_head", "has_own_lm_head"),
++])
++def test_dspark_requires_owned_weights(method, flag, monkeypatch):
++    def forbidden(*args, **kwargs):
++        raise AssertionError("CPU test must not initialize an NPU")
++
++    monkeypatch.setattr(torch.npu, "_lazy_init", forbidden)
++    # Register operators before attention imports, as on worker startup.
++    from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
++
++    import vllm_ascend.ops  # noqa: F401
++    from vllm_ascend.spec_decode.llm_base_proposer import AscendSpecDecodeBaseProposer
++    from vllm_ascend.spec_decode.llm_base_proposer import Qwen3DSparkForCausalLM as bound_model
++
++    assert bound_model is Qwen3DSparkForCausalLM
++    draft = SimpleNamespace(**{flag: True})
++    proposer = SimpleNamespace(method="dspark", model=draft)
++    # No target access or TP/device communication is needed for owned weights.
++    getattr(AscendSpecDecodeBaseProposer, method)(proposer, object())
++    setattr(draft, flag, False)
++    with pytest.raises(ValueError, match="requires its own"):
++        getattr(AscendSpecDecodeBaseProposer, method)(proposer, object())
+diff --git a/vllm_ascend/spec_decode/llm_base_proposer.py b/vllm_ascend/spec_decode/llm_base_proposer.py
+index a9593c57..65dc3ee9 100644
+--- a/vllm_ascend/spec_decode/llm_base_proposer.py
++++ b/vllm_ascend/spec_decode/llm_base_proposer.py
+@@ -27,6 +27,7 @@ from vllm.model_executor.models.deepseek_eagle3 import Eagle3DeepseekV2ForCausal
+ from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+ from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
+ from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
++from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+ from vllm.triton_utils import HAS_TRITON, triton
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.platform_utils import is_pin_memory_available
+@@ -56,12 +57,7 @@ from vllm_ascend.models.llama_eagle3_vwn import Eagle3VwnLlamaForCausalLM
+ from vllm_ascend.ops.triton.spec_decode.utils import prepare_inputs_padded_kernel
+ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+ from vllm_ascend.spec_decode.utils import SlidingWindowAdapter
+-from vllm_ascend.utils import enable_sp, lmhead_tp_enable, shared_expert_dp_enabled, vllm_version_is
+-
+-if not vllm_version_is("0.23.0"):
+-    from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+-else:
+-    Qwen3DSparkForCausalLM = None
++from vllm_ascend.utils import enable_sp, lmhead_tp_enable, shared_expert_dp_enabled
+ 
+ 
+ @contextmanager
+@@ -427,6 +423,12 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
+         we share the target model's embedding layers with the draft model to save
+         memory.
+         """
++        if self.method == "dspark":
++            # An online-trained draft must never alias policy weights, including
++            # identical initial embeddings. Later updates evolve independently.
++            if not getattr(self.model, "has_own_embed_tokens", False):
++                raise ValueError("Online DSpark requires its own embed_tokens")
++            return
+         if get_pp_group().world_size == 1:
+             if hasattr(target_language_model.model, "embed_tokens"):
+                 target_embed_tokens = target_language_model.model.embed_tokens
+@@ -491,6 +493,10 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
+     def _maybe_share_lm_head(self, model: nn.Module) -> None:
+         # some model definition do not define lm_head explicitly
+         # and reuse embed_tokens for lm_head, e.g., CohereForCausalLM
++        if self.method == "dspark":
++            if not getattr(self.model, "has_own_lm_head", False):
++                raise ValueError("Online DSpark requires its own lm_head")
++            return
+         if self.method in ("eagle", "dflash"):
+             # For DFlash drafters trained with a reduced draft vocabulary, the
+             # draft model ships its own lm_head of shape [draft_vocab_size,
+diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
+index 25536970..26128850 100644
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -546,9 +546,8 @@ class NPUModelRunner(GPUModelRunner):
+             if vllm_config.speculative_config
+             else None
+         )
+-        if not vllm_version_is("0.23.0"):
+-            if vllm_config.speculative_config and vllm_config.speculative_config.use_dspark():
+-                self.use_aux_hidden_state_outputs = True
++        if vllm_config.speculative_config and vllm_config.speculative_config.use_dspark():
++            self.use_aux_hidden_state_outputs = True
+         # When True, run update_full_graph_params before self.model (ENPU / graph capture order).
+         # Internal / non-public toggle: read C getenv ``ENPU_ENABLE`` from enpu code (not in envs.py).
+         _enpu = get_c_env("ENPU_ENABLE")

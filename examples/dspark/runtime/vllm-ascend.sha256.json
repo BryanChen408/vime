@@ -1,0 +1,5 @@
+{
+  "tests/ut/spec_decode/test_dspark_online.py": "4bffd58a87ff2aaae0ca469fb47af8d1c6e3daa7a5d35d73f340c1ff4387ce7b",
+  "vllm_ascend/spec_decode/llm_base_proposer.py": "d5a320a08f37c59b6452d50a1ef6f62991368ce37a7739cec1a1090a41dea66c",
+  "vllm_ascend/worker/model_runner_v1.py": "74735a54a6aeb9dee856dc645c4511f64032117b67d81f59723be8305b159167"
+}

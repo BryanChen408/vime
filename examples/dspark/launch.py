@@ -190,14 +190,16 @@ def check_dependencies():
     try:
         from vllm.model_executor.models import ModelRegistry
 
-        if "Qwen3DSparkForCausalLM" not in ModelRegistry.get_supported_archs():
-            raise ValueError("Qwen3DSparkForCausalLM not registered")
+        if "Qwen3DSparkModel" not in ModelRegistry.get_supported_archs():
+            raise ValueError("Qwen3DSparkModel not registered")
         module = importlib.import_module("vllm.model_executor.models.qwen3_dspark")
         if not callable(getattr(module.Qwen3DSparkForCausalLM, "load_weights", None)):
             raise ValueError("draft loader missing")
     except Exception as exc:
         errors.append(f"D1: draft registry/model/loader unavailable: {exc}")
     try:
+        # Match worker startup: register ops before importing attention/proposers.
+        importlib.import_module("vllm_ascend.ops")
         importlib.import_module("vllm_ascend.spec_decode.dspark_proposer")
         importlib.import_module("vllm_ascend.patch.worker.patch_qwen3_dspark")
     except Exception as exc:
@@ -215,6 +217,8 @@ def runtime_env():
         "SLIME_SCRIPT_TRAIN_BACKEND",
         "PYTHONUNBUFFERED",
         "VLLM_VERSION",
+        "VLLM_USE_V2_MODEL_RUNNER",
+        "DSPARK_RUNTIME",
         "VLLM_ASCEND_ENABLE_NZ",
         "QWEN36_CAUSAL_CONV1D_IMPL",
         "PYTORCH_NPU_ALLOC_CONF",
@@ -253,7 +257,13 @@ def parse_training_args(argv):
 def main():
     mode = sys.argv[1]
     argv = sys.argv[3:]
-    if sys.argv[2] != "--" or mode not in ("--config-only", "--print-command", "--preflight", "--run"):
+    if sys.argv[2] != "--" or mode not in (
+        "--config-only",
+        "--print-command",
+        "--preflight",
+        "--cpu-preflight",
+        "--run",
+    ):
         raise ValueError("Use run-qwen36-35B-A3B-dspark-colocate-npu.sh")
     if mode == "--print-command":
         parse_config(argv)
@@ -261,6 +271,24 @@ def main():
         return
     args = check_config(argv)
     if mode == "--config-only":
+        return
+    if mode == "--cpu-preflight":
+        from examples.dspark.cpu_guard import no_accelerators
+
+        with no_accelerators():
+            check_dependencies()
+            from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
+
+            config = SpeculatorsConfig.from_pretrained(args.vllm_speculative_config["model"])
+            if (
+                config.architectures != ["Qwen3DSparkModel"]
+                or tuple(config.target_layer_ids) != args.dspark_target_layer_ids
+            ):
+                raise ValueError("Inference architecture / feature hooks differ from training")
+            if config.block_size != args.dspark_block_size or config.mask_token_id != args.dspark_mask_token_id:
+                raise ValueError("Inference block / mask differs from training")
+            parse_training_args(argv)
+            print("[cpu-preflight] PASS config conversion, imports and production parser; no accelerator/Ray startup")
         return
     check_dependencies()
     # Parse through the same imports/validators as the real driver, before Ray init.

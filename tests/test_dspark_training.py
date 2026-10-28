@@ -16,6 +16,7 @@ import types
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -428,6 +429,13 @@ def _distributed_loss_worker(rank, rendezvous, result_path):
 
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    # This test creates a Gloo DP group, not Megatron model-parallel groups.
+    # Select it explicitly even when a real Megatron checkout is importable.
+    dp_adapter = patch(
+        "vime.backends.megatron_utils.dspark.loss._data_parallel_group_and_size",
+        return_value=(dist.group.WORLD, dist.get_world_size()),
+    )
+    dp_adapter.start()
     try:
         parameter = torch.tensor([0.3, -0.7, 0.1, 0.9, -0.2], requires_grad=True)
         config = DSparkConfig(block_size=2, confidence_head_alpha=0)
@@ -460,6 +468,7 @@ def _distributed_loss_worker(rank, rendezvous, result_path):
         if rank == 0:
             torch.save({"grad": parameter.grad, "metrics": metrics}, result_path)
     finally:
+        dp_adapter.stop()
         dist.destroy_process_group()
 
 

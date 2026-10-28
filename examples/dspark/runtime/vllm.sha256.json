@@ -1,0 +1,7 @@
+{
+  "vllm/config/speculative.py": "3988ec08fa4330f3f43e502f8f29b4d0da624ae934bdf148b28165d934ea9b48",
+  "vllm/config/vllm.py": "61e885296fbad4035d60ed6ec04f075a97ae2ea31582e21153f2a18a18b19efc",
+  "vllm/model_executor/models/qwen3_dspark.py": "e391aa54d0a88a1045b3779ae59b9800654767931ac615c9d7ad29a7a37415c8",
+  "vllm/model_executor/models/registry.py": "ab3c4271084e3d0de3c0280f74f4a17b2be7ba0beb50cc76f91e800af81c19a4",
+  "vllm/transformers_utils/configs/speculators/algos.py": "58217903e6e712688638b6a893483dbc0f95114cfc1f47341212c6f926f3cf16"
+}

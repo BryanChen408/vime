@@ -153,3 +153,24 @@ def test_mindspeed_registration_precedes_production_parser(monkeypatch):
     _, args = launch.parse_training_args(["--optimization-level", "0"])
     assert calls == ["torch_npu", "mindspeed.megatron_adaptor", "train"]
     assert args.optimization_level == 0
+
+
+def test_unprepared_runtime_is_rejected(tmp_path):
+    result = render(tmp_path, DSPARK_RUNTIME=str(tmp_path))
+    assert result.returncode == 2
+    assert "not prepared" in result.stderr
+
+
+def test_cpu_guard_blocks_device_and_ray_startup_and_restores_environment(monkeypatch):
+    import ray
+    import torch
+
+    from examples.dspark.cpu_guard import no_accelerators
+
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
+    with no_accelerators():
+        assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == ""
+        for start in (torch.npu._lazy_init, torch.cuda._lazy_init, ray.init):
+            with pytest.raises(RuntimeError, match="CPU-only check forbids"):
+                start()
+    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "0,1,2,3,4,5,6,7"

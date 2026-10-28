@@ -1,0 +1,7 @@
+{
+  "vllm_base": "ca4f1b7a595c5266f841e828622c3a59a86ece9f",
+  "ascend_base": "1bcb4a4b926c1ca89d39fb6cf620d13fb8dcbb0e",
+  "upstream_dspark": ["f5a8d73377d0f0a4e00cba172f9fbd0d50471b07", "2b753ad200d52a2dc16e61ff3c92a45711e2750c"],
+  "vllm_version": "0.23.0",
+  "scope": "Qwen3 DSpark, vanilla Markov, full vocabulary, Ascend V1; hardware acceptance pending"
+}
