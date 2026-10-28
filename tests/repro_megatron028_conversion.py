@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def main():
+def load_training_model():
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
@@ -27,15 +27,12 @@ def main():
     from megatron.training.training import get_model
     from mindspeed.args_utils import get_full_args
     from mindspeed.megatron_adaptor import repatch
-    from safetensors import safe_open
 
     import vime_plugins.mbridge.qwen3_5  # noqa: F401
     from mbridge import AutoBridge
     from vime.backends.megatron_utils.arguments import set_default_megatron_args
     from vime.backends.megatron_utils.initialize import init
     from vime.backends.megatron_utils.model_provider import get_model_provider_func
-    from vime.backends.megatron_utils.update_weight.common import named_params_and_buffers
-    from vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct import HfWeightIteratorDirect
     from vime.utils.distributed_utils import init_gloo_group
 
     rank = int(os.environ["RANK"])
@@ -76,6 +73,27 @@ def main():
     faulthandler.cancel_dump_traceback_later()
     print(f"RANK {rank}: model loaded in {time.monotonic()-started:.1f}s", flush=True)
     args.update_weight_buffer_size = 128 * 1024**2
+    return args, model
+
+
+def main():
+    import torch
+    import torch.distributed as dist
+    from safetensors import safe_open
+
+    args, model = load_training_model()
+    if os.environ.get("VIME_VALIDATE_COLOCATE") == "1":
+        from repro_megatron028_colocate import validate
+
+        validate(args, model)
+        dist.destroy_process_group()
+        return
+
+    from vime.backends.megatron_utils.update_weight.common import named_params_and_buffers
+    from vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct import HfWeightIteratorDirect
+
+    rank = dist.get_rank()
+    started = time.monotonic()
     iterator = HfWeightIteratorDirect(args, model, model_name="qwen3_5_moe", quantization_config=None)
     weights = dict(named_params_and_buffers(args, model))
     index = json.loads((Path(args.hf_checkpoint) / "model.safetensors.index.json").read_text())["weight_map"]
@@ -129,7 +147,7 @@ def main():
         "checkpoint_tensors": len(expected),
         "differences": differences,
         "dtype_changes": casts,
-        "seconds": time.monotonic() - started,
+        "conversion_seconds": time.monotonic() - started,
         "peak_npu_allocated_gib": torch.npu.max_memory_allocated() / 2**30,
     }
     out = Path(os.environ["VIME_VALIDATION_OUTPUT"])
