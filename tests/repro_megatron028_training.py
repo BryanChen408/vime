@@ -2,6 +2,7 @@
 
 Uses synthetic token sequences and LM cross entropy, not the full RL/Polar loop.
 Run with run_megatron028_training.sh on eight reserved NPUs.
+Set VIME_VALIDATE_COLOCATE=1 to run four TP2 rollout engines between steps.
 """
 
 import dataclasses
@@ -37,17 +38,25 @@ def main():
 
     from vime.backends.megatron_utils.update_weight.common import named_params_and_buffers
     from vime.utils.distributed_utils import get_gloo_group
+    from vime.utils.memory_utils import clear_memory
     from vime.utils.npu_training_state_offloader import NPUTrainingStateOffloader
     from vime.utils.npu_weight_offloader import NPUWeightOffloader
     from vime.utils.tensor_backper import TensorBackuper
 
     assert dist.get_world_size() == 8
-    assert (args.tensor_model_parallel_size, args.pipeline_model_parallel_size, args.context_parallel_size, args.expert_model_parallel_size) == (1, 2, 1, 4)
+    assert (
+        args.tensor_model_parallel_size,
+        args.pipeline_model_parallel_size,
+        args.context_parallel_size,
+        args.expert_model_parallel_size,
+    ) == (1, 2, 1, 4)
     rank = dist.get_rank()
     out = Path(os.environ["VIME_VALIDATION_OUTPUT"])
     out.mkdir(parents=True, exist_ok=True)
     faulthandler.dump_traceback_later(180, repeat=True)
-    config = OptimizerConfig(**{f.name: getattr(args, f.name) for f in dataclasses.fields(OptimizerConfig) if hasattr(args, f.name)})
+    config = OptimizerConfig(
+        **{f.name: getattr(args, f.name) for f in dataclasses.fields(OptimizerConfig) if hasattr(args, f.name)}
+    )
     config.timers = None
     optimizer = get_megatron_optimizer(config, model, use_gloo_process_groups=args.enable_gloo_process_groups)
     model_config = get_model_config(model[0])
@@ -64,8 +73,16 @@ def main():
         tokens = (torch.arange(args.seq_length, device="npu").unsqueeze(0) % 1000) + 100
         positions = torch.arange(args.seq_length, device="npu").unsqueeze(0)
         cu = torch.tensor([0, args.seq_length], device="npu", dtype=torch.int32)
-        packed = PackedSeqParams(cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=args.seq_length, max_seqlen_kv=args.seq_length, qkv_format="thd")
-        output = module(input_ids=tokens, position_ids=positions, attention_mask=None, labels=tokens + 1, packed_seq_params=packed)
+        packed = PackedSeqParams(
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            max_seqlen_q=args.seq_length,
+            max_seqlen_kv=args.seq_length,
+            qkv_format="thd",
+        )
+        output = module(
+            input_ids=tokens, position_ids=positions, attention_mask=None, labels=tokens + 1, packed_seq_params=packed
+        )
 
         def loss_func(losses):
             loss = losses.float().mean()
@@ -80,7 +97,17 @@ def main():
     # Check a full dense matrix on each stage; a small BF16 slice may round away a real update.
     probe_name, probe = next((n, p) for n, p in model[0].named_parameters() if "linear_attn.in_proj.weight" in n)
     report = {"rank": rank, "tp": 1, "pp": 2, "cp": 1, "ep": 4, "steps": [], "probe": probe_name}
-    for step in (1, 2):
+    colocate = os.environ.get("VIME_VALIDATE_COLOCATE") == "1"
+
+    def train_step(step):
+        if step > 1:
+            clear_memory()
+            reload_process_groups()
+            weight_offloader.onload(model)
+            state_offloader.onload(optimizer)
+            for name, param in named_params_and_buffers(args, model):
+                assert torch.equal(param.detach().cpu(), backup.get("actor")[name]), name
+            print(f"RANK {rank}: PASS exact parameter restoration after real DDP/state handoff", flush=True)
         started = time.monotonic()
         for module in model:
             module.zero_grad_buffer()
@@ -101,14 +128,21 @@ def main():
         assert success and math.isfinite(float(grad_norm)) and float(grad_norm) > 0, (success, grad_norm)
         changed = int((before != probe.detach().cpu()).sum())
         assert changed > 0, f"No parameter update on rank {rank}"
-        result = {"step": step, "grad_norm": float(grad_norm), "changed_probe_elements": changed, "losses": [{k: float(v) for k, v in loss.items()} for loss in losses], "seconds": time.monotonic() - started, "peak_npu_gib": torch.npu.max_memory_allocated() / 2**30}
+        result = {
+            "step": step,
+            "grad_norm": float(grad_norm),
+            "changed_probe_elements": changed,
+            "losses": [{k: float(v) for k, v in loss.items()} for loss in losses],
+            "seconds": time.monotonic() - started,
+            "peak_npu_gib": torch.npu.max_memory_allocated() / 2**30,
+        }
         report["steps"].append(result)
         print(f"RANK {rank}: STEP_RESULT {json.dumps(result)}", flush=True)
         del before, losses
         for module in model:
             module.zero_grad_buffer()
         optimizer.zero_grad()
-        if step == 1:
+        if step == 1 or colocate:
             backup.backup("actor")
             state_offloader.offload(optimizer, model=model)
             destroy_process_groups()
@@ -117,13 +151,18 @@ def main():
             assert report["released_flat_buffer_gib"] > 20, report
             assert report["sleep_allocated_gib"] < 2, report
             dist.barrier(group=get_gloo_group())
-            reload_process_groups()
-            weight_offloader.onload(model)
-            state_offloader.onload(optimizer)
-            for name, param in named_params_and_buffers(args, model):
-                assert torch.equal(param.detach().cpu(), backup.get("actor")[name]), name
-            print(f"RANK {rank}: PASS exact parameter restoration after real DDP/state handoff", flush=True)
+            if colocate:
+                # Weight conversion needs PP/EP collectives while DDP buffers remain offloaded.
+                reload_process_groups()
         (out / f"training-rank{rank}.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    if colocate:
+        from repro_megatron028_colocate import validate
+
+        validate(args, model, backup=backup, train_step=train_step)
+    else:
+        for step in (1, 2):
+            train_step(step)
     dist.barrier(group=get_gloo_group())
     faulthandler.cancel_dump_traceback_later()
     print(f"RANK {rank}: PASS two 35B LM training steps across state handoff", flush=True)
