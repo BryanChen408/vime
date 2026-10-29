@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def load_training_model():
+def load_training_model(*, wrap_with_ddp=False):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
@@ -48,7 +48,7 @@ def load_training_model():
     init(args)
     init_gloo_group()
     started = time.monotonic()
-    model = get_model(get_model_provider_func(args), ModelType.encoder_or_decoder, wrap_with_ddp=False)
+    model = get_model(get_model_provider_func(args), ModelType.encoder_or_decoder, wrap_with_ddp=wrap_with_ddp)
     print(f"RANK {rank}: model built, allocated={torch.npu.memory_allocated()/2**30:.2f} GiB", flush=True)
     faulthandler.dump_traceback_later(90, repeat=True)
     print(f"RANK {rank}: constructing bridge", flush=True)
@@ -66,10 +66,15 @@ def load_training_model():
 
     bridge._weight_to_mcore_format = progress_convert
     # mbridge copies into existing tensors; cache their views to avoid rebuilding 20K keys per parameter.
+    bridge_model = model
+    if wrap_with_ddp:
+        from megatron.training.utils import unwrap_model
+
+        bridge_model = unwrap_model(model)
     with ExitStack() as stack:
-        for module in model:
+        for module in bridge_model:
             stack.enter_context(patch.object(module, "state_dict", return_value=module.state_dict()))
-        bridge.load_weights(model, args.hf_checkpoint, memory_efficient=True)
+        bridge.load_weights(bridge_model, args.hf_checkpoint, memory_efficient=True)
     faulthandler.cancel_dump_traceback_later()
     print(f"RANK {rank}: model loaded in {time.monotonic()-started:.1f}s", flush=True)
     args.update_weight_buffer_size = 128 * 1024**2
