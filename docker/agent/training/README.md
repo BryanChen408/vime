@@ -135,6 +135,7 @@ vLLM 0.21 patches to this image.
   of 0.28 releases. Preserve these source revisions when reproducing tests.
 - Qwen3.6-35B-A3B: training TP1 / PP2 / EP4 / ETP1 / CP1 on eight NPUs;
   four colocated TP2 rollout engines, text only, no MTP or PD.
+  The long operator-agent smoke uses CP2 and a 32K per-GPU packing budget.
 - VIME upstream baseline `369c813` requires bootstrap mode negotiation.
   Polar `a3-pd` at `e57fa702` and the old host copy at `d7e05242` lack it.
   Matching Polar code is `feat/ascendc-rl-t2a` at `a8e30650`, merged into
@@ -187,5 +188,55 @@ runtime and CLI measured 36,906 prompt tokens for the first operator, including
 18 tool definitions; with 2,048 output tokens the minimum is 38,954, so 32K
 cannot admit even the first turn. Evidence: `/migration/028-prompt-capture/`;
 the capture script is tracked in Polar at `528897d9`.
+
+The real Polar run at VIME `a2b88b8` completed bootstrap, initial weight sync,
+32 agent inference calls and four trajectories of 45,271–56,836 tokens.
+All response-token, loss-mask and logprob lengths matched, and all training
+logprobs were finite. Each session hit the eight-turn smoke budget before
+producing a submission (`submission_missing`, reward zero); this does not
+validate successful operator judging. Training then ran out of memory in
+MoE recomputation during backward on NPU 4: 1.54 GiB requested with 1.48 GiB
+free, 52.22 GiB allocated and 56.19 GiB reserved. Evidence is in
+`/migration/028-production-polar-64k-eager/summary.json` and `trajectory-check.json`.
+This run used CP1 with expandable segments disabled, unlike the old launcher's
+`FEAT_TRAIN_EXPANDABLE=1` setting. The complete Polar training step is not yet
+validated. Failure notification now bounds long Ray tracebacks to Polar's
+2,000-character limit, preserving the exception header and root cause
+(`9eda05f`, 38 synchronous bridge tests passed).
+Replaying the same four saved trajectories with the existing `forge_load`
+rollout entry kept all four colocated vLLM engines live. Restoring training
+`expandable_segments:True` still failed in CP1 MoE backward: 1.83 GiB requested,
+56.11 GiB active, 56.47 GiB reserved, 1.33 GiB free. Thus allocator fragmentation
+alone does not explain the capacity limit. Evidence:
+`/migration/028-polar-replay-expandable/summary.json`.
+For CP>1, this MindSpeed revision also requires `--optimization-level 2` to
+activate its context-parallel feature. A CP2 run with the smoke baseline's
+level 0 stopped during model construction with a mock full-attention spec.
+A separate import/repatch probe confirmed that level 2 selects
+`MindSpeedCPDotProductAttention` (`/migration/028-cp-feature-probe.log`).
+The first CP2/level-2 replay also OOMed because the 64K **per-GPU** token
+budget packed two trajectories into each microbatch (45.5K–53.9K tokens per
+rank). Context length and per-GPU packing budget are different controls:
+64K context with CP2 and a 32K per-GPU budget schedules one trajectory per
+microbatch (22.6K–28.4K tokens per rank). The existing scheduler reproduced
+both schedules with the actual lengths; evidence:
+`/migration/028-polar-replay-cp2-opt2/batch-schedule-probe.json`.
+
+The corrected CP2/level-2/32K-budget replay completed one production
+`train.py` step at `9eda05f`: all eight ranks finished backward, CPU Adam
+completed, and weights plus KV cache were restored on all four TP2 engines.
+The four saved samples were unchanged (tokens, masks, logprobs and rewards).
+Maximum reported reserved memory was 57.39 GiB; mean train/rollout logprob
+absolute difference was 0.05915. Gradient norm was zero, as expected for
+these all-zero-reward groups; this is execution validation, not evidence of
+learning. Evidence: `/migration/028-polar-replay-cp2-32k/summary.json`,
+`completed.json`, `train-metrics.json`, and `replay-check.json`.
+The Polar smoke script now selects this configuration. A fresh live Polar run
+still needs to verify the durable epoch transition with it, and successful
+operator submission/judging needs a larger agent budget. This replay did not
+test generation after training: the API servers exited with Ray shutdown
+before the external probe. Tests covered trajectories up to 56,836 tokens;
+they do not establish headroom for every 64K workload or multi-step stability.
+
 Keep failed policy-control state for diagnosis: a `recovery_required` transition
 deliberately blocks a new run. Never reset shared service state to bypass it.
