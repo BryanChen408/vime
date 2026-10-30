@@ -2,6 +2,7 @@
 # Requires the isolated host-52 Polar profile.vime028-smoke.yaml services.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export VIME_VALIDATE_POLAR=1
 exec bash tests/run_train028_rl.sh \
  --rollout-function-path vime_bridge.rollout.generate_rollout_polar_sync \
  --eval-function-path vime_bridge.rollout.generate_rollout_polar_sync \

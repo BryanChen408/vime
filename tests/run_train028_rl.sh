@@ -7,6 +7,11 @@ set -euo pipefail
 : "${VIME_VALIDATION_OUTPUT:?Set a new report directory}"
 cd "$(dirname "$0")/.."
 source scripts/models/qwen3.5-35B-A3B.sh
+CHAT_TEMPLATE_ARGS=(--apply-chat-template --apply-chat-template-kwargs '{"enable_thinking":false}')
+if [[ "${VIME_VALIDATE_POLAR:-0}" == 1 ]]; then
+    # Polar applies its own chat template to the original task instruction.
+    CHAT_TEMPLATE_ARGS=()
+fi
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 export CUDA_DEVICE_MAX_CONNECTIONS=1 OMP_NUM_THREADS=1 GLOO_SOCKET_IFNAME=lo
 export QWEN36_CAUSAL_CONV1D_IMPL=triton VIME_MEM_PROBE=1
@@ -27,7 +32,7 @@ rows = [
 ]
 (Path(os.environ['VIME_VALIDATION_OUTPUT']) / 'prompts.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
 PY
-timeout 1800 python - "${MODEL_ARGS[@]}" \
+timeout "${VALIDATION_TIMEOUT:-1800}" python - "${MODEL_ARGS[@]}" \
  --hf-checkpoint "$HF_CHECKPOINT" --ref-load "$TRAIN_CHECKPOINT" \
  --megatron-to-hf-mode raw --qwen-gdn-backend npu --optimization-level 0 \
  --actor-num-nodes 1 --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
@@ -43,7 +48,7 @@ timeout 1800 python - "${MODEL_ARGS[@]}" \
  --optimizer adam --lr 3e-6 --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 \
  --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer \
  --prompt-data "$VIME_VALIDATION_OUTPUT/prompts.jsonl" --input-key text --label-key label \
- --apply-chat-template --apply-chat-template-kwargs '{"enable_thinking":false}' \
+ "${CHAT_TEMPLATE_ARGS[@]}" \
  --num-rollout 2 --rollout-batch-size 2 --n-samples-per-prompt 4 \
  --rollout-max-response-len 64 --rollout-max-context-len 256 --rollout-temperature 0.9 \
  --rm-type f1 --advantage-estimator grpo --eps-clip 0.2 \
