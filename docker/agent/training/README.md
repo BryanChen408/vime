@@ -147,7 +147,7 @@ budgets. VIME's actual `prepare_initial_policy` also passed against host 52:
 it does not establish that a complete Polar RL step succeeds.
 
 The production-entry smoke scripts are `tests/run_train028_rl.sh` (short
-native F1/GRPO) and `tests/run_train028_polar.sh` (32K operator-agent rollout).
+native F1/GRPO) and `tests/run_train028_polar.sh` (64K operator-agent rollout).
 They disable SwiGLU fusion with `--no-bias-swiglu-fusion`: the image's NPU
 Inductor generated a dynamic-shape weighted SwiGLU wrapper with a constant
 kernel extent, and the first formal RL run failed with an SMMU/vector-core
@@ -175,5 +175,11 @@ bash tests/run_train028_rl.sh --num-rollout 1
 The Polar script additionally requires the isolated host-52 services and a free
 judge NPU (the test profile uses card 8). Its service launcher and profile are
 tracked in the isolated Polar repository under `deploy/ascend_operator/`.
+It enables the `qwen3_coder` tool parser and `qwen3` reasoning parser through
+the existing launcher environment variables. A CPU-only capture using the real
+runtime and CLI measured 36,906 prompt tokens for the first operator, including
+18 tool definitions; with 2,048 output tokens the minimum is 38,954, so 32K
+cannot admit even the first turn. Evidence: `/migration/028-prompt-capture/`;
+the capture script is tracked in Polar at `528897d9`.
 Keep failed policy-control state for diagnosis: a `recovery_required` transition
 deliberately blocks a new run. Never reset shared service state to bypass it.

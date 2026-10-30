@@ -16,6 +16,6 @@ exec bash tests/run_train028_rl.sh \
  --polar-policy-transition-enabled --rollout-request-timeout 900 \
  --rollout-min-complete-accept-fraction 1 --rollout-sync-oversubscribe-factor 1 \
  --rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 4 --use-dynamic-global-batch-size \
- --seq-length 32768 --rollout-max-context-len 32768 --rollout-max-response-len 2048 \
- --max-tokens-per-gpu 32768 --chunked-lm-head --log-probs-chunk-size 64 \
- --vllm-max-model-len 32768 --vllm-max-num-seqs 2 --use-tis "$@"
+ --seq-length 65536 --rollout-max-context-len 65536 --rollout-max-response-len 2048 \
+ --max-tokens-per-gpu 65536 --chunked-lm-head --log-probs-chunk-size 64 \
+ --vllm-max-model-len 65536 --vllm-max-num-seqs 2 --use-tis "$@"
