@@ -42,6 +42,7 @@ timeout "${VALIDATION_TIMEOUT:-1800}" python - "${MODEL_ARGS[@]}" \
  --micro-batch-size 1 --global-batch-size 8 --seq-length 256 \
  --use-dynamic-batch-size --max-tokens-per-gpu 256 \
  --no-gradient-accumulation-fusion --accumulate-allreduce-grads-in-fp32 \
+ --no-bias-swiglu-fusion \
  --attention-dropout 0 --hidden-dropout 0 --attention-softmax-in-fp32 \
  --attention-backend flash --use-flash-attn \
  --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \

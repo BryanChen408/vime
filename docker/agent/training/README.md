@@ -119,3 +119,54 @@ pulling the quay base:
 | MindSpeed | gitcode.com/Ascend/MindSpeed | fc63de5c | patches/mindspeed-vime.patch |
 | flash-linear-attention-npu | github.com/flashserve/flash-linear-attention-npu | v26.1.0 | (none) |
 | vime | github.com/BryanChen408/vime | feature/swe-tasks | (none) |
+
+## 5. A2 / x86 vLLM 0.28 migration validation
+
+The `migration/vllm-028-colocate` branch is being validated on host 52 in
+`vime-028-colocate`, starting from image
+`vllm-ascend:a2-cann-9.1.0-vllm-ascend-main-vllm-0.28.0` (`2a0fa6fc2c50`).
+This is a separate baseline from the A3 build above. Do not apply the old
+vLLM 0.21 patches to this image.
+
+- Python 3.12.13, CPU torch 2.10.0 and torchvision 0.25.0,
+  torch-npu 2.10.0.post4, CANN 9.1.0, triton-ascend 3.2.2.
+- Image sources: vLLM `2cf0a691`, vllm-ascend `3b7cf0f`. The latter reports
+  `0.19.1rc2.dev`; the image tag does not identify an official matched pair
+  of 0.28 releases. Preserve these source revisions when reproducing tests.
+- Qwen3.6-35B-A3B: training TP1 / PP2 / EP4 / ETP1 / CP1 on eight NPUs;
+  four colocated TP2 rollout engines, text only, no MTP or PD.
+- VIME upstream baseline `369c813` requires bootstrap mode negotiation.
+  Polar `a3-pd` at `e57fa702` and the old host copy at `d7e05242` lack it.
+  Matching Polar code is `feat/ascendc-rl-t2a` at `a8e30650`, merged into
+  the isolated `migration/vllm-028-smoke` branch at `d89f40ac`.
+
+On 2026-10-30, the matching Polar passed 82 focused tests covering bootstrap,
+policy boundaries, inflight tracking, trajectory prefix merging and evaluation
+budgets. VIME's actual `prepare_initial_policy` also passed against host 52:
+`/migration/028-polar-bootstrap-matched.json`. This checks the handshake;
+it does not establish that a complete Polar RL step succeeds.
+
+The production-entry smoke scripts are `tests/run_train028_rl.sh` (short
+native F1/GRPO) and `tests/run_train028_polar.sh` (32K operator-agent rollout).
+They disable SwiGLU fusion with `--no-bias-swiglu-fusion`: the image's NPU
+Inductor generated a dynamic-shape weighted SwiGLU wrapper with a constant
+kernel extent, and the first formal RL run failed with an SMMU/vector-core
+exception (`507035`). The eager path passed changing-token-count forward and
+gradient checks against FP32 using `tests/repro_npu_swiglu028.py`.
+They require a new output directory, eight free NPUs numbered 0–7, the HF
+checkpoint, and its converted Megatron checkpoint. Inside this test container:
+
+```bash
+source /migration/env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HF_CHECKPOINT=/home/docker/Qwen3.6-35B-A3B
+export TRAIN_CHECKPOINT=/home/docker/Qwen3.6-35B-A3B_fused_torch_dist
+export VIME_VALIDATION_OUTPUT=/migration/028-production-rl-new
+bash tests/run_train028_rl.sh --num-rollout 1
+```
+
+The Polar script additionally requires the isolated host-52 services and a free
+judge NPU (the test profile uses card 8). Its service launcher and profile are
+tracked in the isolated Polar repository under `deploy/ascend_operator/`.
+Keep failed policy-control state for diagnosis: a `recovery_required` transition
+deliberately blocks a new run. Never reset shared service state to bypass it.
