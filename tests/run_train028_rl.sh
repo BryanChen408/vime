@@ -14,6 +14,7 @@ if [[ "${VIME_VALIDATE_POLAR:-0}" == 1 ]]; then
 fi
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 export CUDA_DEVICE_MAX_CONNECTIONS=1 OMP_NUM_THREADS=1 GLOO_SOCKET_IFNAME=lo
+export TORCHDYNAMO_DISABLE=1
 export QWEN36_CAUSAL_CONV1D_IMPL=triton VIME_MEM_PROBE=1
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_INSECURE_SERIALIZATION=1
@@ -42,7 +43,6 @@ timeout "${VALIDATION_TIMEOUT:-1800}" python - "${MODEL_ARGS[@]}" \
  --micro-batch-size 1 --global-batch-size 8 --seq-length 256 \
  --use-dynamic-batch-size --max-tokens-per-gpu 256 \
  --no-gradient-accumulation-fusion --accumulate-allreduce-grads-in-fp32 \
- --no-bias-swiglu-fusion \
  --attention-dropout 0 --hidden-dropout 0 --attention-softmax-in-fp32 \
  --attention-backend flash --use-flash-attn \
  --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \

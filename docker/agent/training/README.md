@@ -148,8 +148,7 @@ it does not establish that a complete Polar RL step succeeds.
 
 The production-entry smoke scripts are `tests/run_train028_rl.sh` (short
 native F1/GRPO) and `tests/run_train028_polar.sh` (64K operator-agent rollout).
-They disable SwiGLU fusion with `--no-bias-swiglu-fusion`: the image's NPU
-Inductor generated a dynamic-shape weighted SwiGLU wrapper with a constant
+The image's NPU Inductor generated a dynamic-shape weighted SwiGLU wrapper with a constant
 kernel extent, and the first formal RL run failed with an SMMU/vector-core
 exception (`507035`). The eager path passed changing-token-count forward and
 gradient checks against FP32 using `tests/repro_npu_swiglu028.py`.
@@ -160,6 +159,13 @@ norm 16.2504, optimizer update, weight transfer to all four TP2 engines, and
 KV restore. Evidence: `/migration/028-production-rl-no-swiglu/summary.json`
 and `completed.json`. This is a single-step check, not long-run convergence
 or an end-to-end Polar operator result.
+The current scripts retain `TORCHDYNAMO_DISABLE=1` from the existing production
+launchers, keeping training helpers eager until NPU dynamic-shape compilation
+is validated. The vLLM launcher removes this training variable from its child
+environment; explicit Triton kernels are unaffected. With this setting, the
+same fused SwiGLU reproduction passes all four token counts and gradient checks
+(`/migration/028-swiglu-dynamo-disabled.json`), so the additional
+`--no-bias-swiglu-fusion` workaround is no longer needed.
 These scripts require a new output directory, eight free NPUs numbered 0–7, the HF
 checkpoint, and its converted Megatron checkpoint. Inside this test container:
 
