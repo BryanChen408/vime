@@ -153,7 +153,14 @@ Inductor generated a dynamic-shape weighted SwiGLU wrapper with a constant
 kernel extent, and the first formal RL run failed with an SMMU/vector-core
 exception (`507035`). The eager path passed changing-token-count forward and
 gradient checks against FP32 using `tests/repro_npu_swiglu028.py`.
-They require a new output directory, eight free NPUs numbered 0–7, the HF
+The fused reproduction passed at 821 tokens but failed at 1033 tokens
+(36.7% of output elements outside tolerance). With fusion disabled, a native
+`train.py` F1/GRPO step completed on eight NPUs: eight valid samples, gradient
+norm 16.2504, optimizer update, weight transfer to all four TP2 engines, and
+KV restore. Evidence: `/migration/028-production-rl-no-swiglu/summary.json`
+and `completed.json`. This is a single-step check, not long-run convergence
+or an end-to-end Polar operator result.
+These scripts require a new output directory, eight free NPUs numbered 0–7, the HF
 checkpoint, and its converted Megatron checkpoint. Inside this test container:
 
 ```bash
