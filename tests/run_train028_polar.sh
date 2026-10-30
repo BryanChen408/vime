@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export VIME_VALIDATE_POLAR=1
+export VLLM_TOOL_CALL_PARSER=qwen3_coder VLLM_REASONING_PARSER=qwen3
 exec bash tests/run_train028_rl.sh \
  --rollout-function-path vime_bridge.rollout.generate_rollout_polar_sync \
  --eval-function-path vime_bridge.rollout.generate_rollout_polar_sync \
