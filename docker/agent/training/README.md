@@ -199,8 +199,8 @@ MoE recomputation during backward on NPU 4: 1.54 GiB requested with 1.48 GiB
 free, 52.22 GiB allocated and 56.19 GiB reserved. Evidence is in
 `/migration/028-production-polar-64k-eager/summary.json` and `trajectory-check.json`.
 This run used CP1 with expandable segments disabled, unlike the old launcher's
-`FEAT_TRAIN_EXPANDABLE=1` setting. The complete Polar training step is not yet
-validated. Failure notification now bounds long Ray tracebacks to Polar's
+`FEAT_TRAIN_EXPANDABLE=1` setting. This CP1 run did not complete a Polar
+training step. Failure notification now bounds long Ray tracebacks to Polar's
 2,000-character limit, preserving the exception header and root cause
 (`9eda05f`, 38 synchronous bridge tests passed).
 Replaying the same four saved trajectories with the existing `forge_load`
@@ -231,12 +231,56 @@ absolute difference was 0.05915. Gradient norm was zero, as expected for
 these all-zero-reward groups; this is execution validation, not evidence of
 learning. Evidence: `/migration/028-polar-replay-cp2-32k/summary.json`,
 `completed.json`, `train-metrics.json`, and `replay-check.json`.
-The Polar smoke script now selects this configuration. A fresh live Polar run
-still needs to verify the durable epoch transition with it, and successful
-operator submission/judging needs a larger agent budget. This replay did not
+The Polar smoke script now selects this configuration. This replay did not
+verify the durable Polar epoch transition, and successful operator
+submission/judging needs a larger agent budget. It also did not
 test generation after training: the API servers exited with Ray shutdown
 before the external probe. Tests covered trajectories up to 56,836 tokens;
 they do not establish headroom for every 64K workload or multi-step stability.
 
+On 2026-10-31, **two live Polar iterations passed** on physical NPUs 0–7,
+using VIME `92658fe` and Polar `319597a4`. Both iterations used the production
+`train.py` entry, CP2 / optimization level 2 / 32K per-GPU packing budget,
+and four colocated TP2 vLLM engines. Each iteration completed backward on
+all eight ranks, CPU Adam, weight transfer, KV restore and a durable policy
+commit. Policy epochs advanced 0 -> 1 -> 2; all four engine versions advanced
+1 -> 2 -> 3. The second iteration generated fresh agent trajectories carrying
+epoch 1, proving online generation after the first training update. The driver
+exited 0 and Polar quiesced at epoch 2. Remaining processes in this test's
+recorded process group were terminated; NPUs 0–7 were verified idle.
+
+The eight training trajectories contained 44,442–63,037 tokens. Token/mask/
+logprob lengths matched and all training logprobs were finite. Maximum reported
+reserved memory across all ranks was 57.35 GiB, with no OOM. Mean train/rollout
+logprob absolute differences were 0.06994 and 0.05261. All rewards and gradient
+norms were zero (`submission_missing` under the eight-turn agent budget), so
+this validates execution, not learning or successful operator evaluation.
+
+There were 96 successful model calls across 12 sessions. Two sessions timed
+out because the old 600-second session budget includes waiting for a run
+worker; VIME rejected one group and successfully collected a replacement in
+each iteration. Polar `9da7f59a` increases the future-launch budget to 1,800
+seconds. Its YAML semantic/diff checks passed; this live run retained the
+600-second setting. One other session's next request exceeded context by one
+token (63,489 input + 2,048 requested output > 65,536); its prior valid
+trajectory was retained. Longer agent budgets, context-limit handling,
+nonzero-reward operator training and long-run stability remain unvalidated.
+No generation after the final epoch-2 commit was requested.
+
+Evidence is under `/migration/028-polar-cp2-online-20261031/`: `summary.json`,
+`completed.json`, `policy-commits.json`, `final-policy.json`,
+`trajectory-check-step{0,1}.json`, `train-metrics.json`,
+`rank-memory-and-backward.json`, `all-session-results.json` and `cleanup.json`.
+For another two-iteration run, select fresh output and Polar run/control
+directories, start the isolated host-52 services, and use the environment
+exports above with:
+
+```bash
+export VIME_VALIDATION_OUTPUT=/migration/028-polar-cp2-online-new
+VALIDATION_TIMEOUT=3600 bash tests/run_train028_polar.sh --num-rollout 2
+```
+
 Keep failed policy-control state for diagnosis: a `recovery_required` transition
 deliberately blocks a new run. Never reset shared service state to bypass it.
+The isolated Polar launcher accepts `POLAR_CONTROL_DIR` (since `319597a4`);
+use a fresh directory for an independent run while preserving old evidence.
