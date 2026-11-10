@@ -4,35 +4,42 @@ import fcntl
 import json
 import math
 import os
+import statistics
 from pathlib import Path
 
 
 def summarize(samples, selected, rid):
     rows = {}
-    matched = set()
+    matched = {}
     for s in samples:
         key = (s['index'], s.get('rollout_id'))
         if key not in selected:
             continue
-        if key in matched:
-            raise ValueError('Duplicate sample identity in rollout dump')
-        matched.add(key)
         polar = (s.get('metadata') or {}).get('polar') or {}
         trajectory = polar.get('trajectory_metadata') or {}
         evaluation = trajectory.get('evaluation') or {}
         op = (evaluation.get('op_name') or (polar.get('result_metadata') or {}).get('op_name')
               or (trajectory.get('task_metadata') or {}).get('op_name') or '未知算子')
+        success = evaluation.get('success')
+        success = success if isinstance(success, bool) else None
+        speed = evaluation.get('speedup_vs_torch')
+        speed = speed if (success is True and isinstance(speed, (int, float))
+                          and not isinstance(speed, bool) and math.isfinite(speed) and speed > 0) else None
+        verdict = (op, success, speed)
+        if key in matched:
+            if matched[key] != verdict:
+                raise ValueError('Conflicting evaluation for one trajectory in rollout dump')
+            continue  # Multiple traces share one trajectory's final verdict.
+        matched[key] = verdict
         row = rows.setdefault(op, dict(op=op, n=0, trainable=0, solved=0, known=0, speeds=[]))
         row['n'] += 1
         row['trainable'] += selected[key]
-        success = evaluation.get('success')
         if isinstance(success, bool):
             row['known'] += 1
             row['solved'] += success
-        speed = evaluation.get('speedup_vs_torch')
-        if success is True and isinstance(speed, (int, float)) and not isinstance(speed, bool) and math.isfinite(speed) and speed > 0:
+        if speed is not None:
             row['speeds'].append(speed)
-    if matched != set(selected):
+    if set(matched) != set(selected):
         raise ValueError('Training sample IDs are missing from rollout dump')
     n = len(selected)
     for row in rows.values():
@@ -40,7 +47,14 @@ def summarize(samples, selected, rid):
         row.update(share=row['n']/n, rate=row['solved']/row['n'] if row['known']==row['n'] else None,
                    speedup_mean=sum(speeds)/len(speeds) if speeds else None,
                    speedup_max=max(speeds) if speeds else None, speedup_n=len(speeds))
-    return dict(round=rid, n=n, trainable=sum(selected.values()), rows=sorted(rows.values(), key=lambda r: (-r['n'], r['op'])))
+    speeds = [speed for _, _, speed in matched.values() if speed is not None]
+    speedup_summary = dict(threshold=1.1, valid_n=len(speeds),
+                           above_target=sum(speed > 1.1 for speed in speeds),
+                           median=statistics.median(speeds) if speeds else None,
+                           above_10=sum(speed > 10 for speed in speeds),
+                           max=max(speeds) if speeds else None)
+    return dict(round=rid, n=n, trainable=sum(selected.values()), speedup_summary=speedup_summary,
+                rows=sorted(rows.values(), key=lambda r: (-r['n'], r['op'])))
 
 
 def atomic_write(path, data):
@@ -76,7 +90,8 @@ def main():
             try:
                 signature = [first.stat().st_mtime_ns, first.stat().st_size,
                              rollout.stat().st_mtime_ns, rollout.stat().st_size]
-                if rid in previous and previous[rid].get('signature') == signature:
+                if (rid in previous and previous[rid].get('signature') == signature
+                        and previous[rid].get('speedup_summary', {}).get('threshold') == 1.1):
                     continue
                 selected = {}
                 target = None
@@ -85,7 +100,8 @@ def main():
                     target = sum(d['global_batch_sizes'])
                     for mb in d['micro_batch_indices']:
                         for j in mb:
-                            selected[(d['sample_indices'][j], d['rollout_ids'][j])] = bool(d['loss_masks'][j].any())
+                            key = (d['sample_indices'][j], d['rollout_ids'][j])
+                            selected[key] = selected.get(key, False) or bool(d['loss_masks'][j].any())
                     del d
                     if len({key[1] for key in selected}) >= target:
                         break

@@ -28,6 +28,7 @@ import glob
 import json
 import time
 import ast
+import math
 import subprocess
 import argparse
 import threading
@@ -949,6 +950,28 @@ TRAIN_ROUNDS_LAST_START = 0.0
 TRAIN_ROUNDS_LOCK = threading.Lock()
 
 
+def round_speedup_series(rounds):
+    """Target attainment over all scheduled sessions; median over valid solved sessions."""
+    series = {key: [] for key in ("x", "rate", "trend", "passed", "total", "valid", "above_10", "median_x", "median")}
+    for row in sorted(rounds, key=lambda r: r["round"]):
+        stats = row.get("speedup_summary") or {}
+        if stats.get("threshold") != 1.1 or row.get("n", 0) <= 0:
+            continue  # Old cache entries are unknown, not zero attainment.
+        passed, total = stats["above_target"], row["n"]
+        series["x"].append(row["round"])
+        series["passed"].append(passed)
+        series["total"].append(total)
+        series["rate"].append(100 * passed / total)
+        series["trend"].append(100 * sum(series["passed"][-3:]) / sum(series["total"][-3:]))
+        series["valid"].append(stats["valid_n"])
+        series["above_10"].append(stats["above_10"])
+        median = stats.get("median")
+        if isinstance(median, (int, float)) and not isinstance(median, bool) and math.isfinite(median) and median > 0:
+            series["median_x"].append(row["round"])
+            series["median"].append(median)
+    return series
+
+
 def op_round_compare():
     """Serve a small local summary; load large training dumps out of process."""
     global TRAIN_ROUNDS_PROCESS, TRAIN_ROUNDS_LAST_START
@@ -1258,6 +1281,7 @@ def build_metrics():
     cur_step = max(r) if r else None
     latest = r[cur_step] if cur_step is not None else {}
     npu, npu_state = _npu_cache_snapshot()
+    op_rounds = op_round_compare()
     return {
         "meta": {
             "log_file": os.path.basename(STATE["log_path"] or ""),
@@ -1283,7 +1307,8 @@ def build_metrics():
         "operators": operator_status(),
         "ops_run": operators_run(),
         "solved_stats": solved_stats(),
-        "op_rounds": op_round_compare(),
+        "op_rounds": op_rounds,
+        "round_speedup": round_speedup_series(op_rounds.get("rounds", [])),
         "health": health_metrics(),
         "phase": phase_status(),
     }
@@ -1559,6 +1584,8 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
   <div class=sechead><span class=secbadge>信号质量</span></div>
   <div class=grid>
     <div class=card><h2>reward (per rollout)</h2><canvas id=c_reward></canvas></div>
+    <div class=card><h2>目标达标率 · 解对且 &gt;1.1×</h2><canvas id=c_speedup_target></canvas><div id=speedup_target_stat class=muted style="margin-top:6px;font-size:11px"></div><div class=muted style="margin-top:4px;font-size:11px">分母为本轮实际训练调度的全部 session（含零 mask）；分子为解对且有效加速比严格大于1.1×的 session，多 trace 仅计一次。失败或缺测速不计达标；橙线合并最近3个有统计的轮次（不足3轮用已有轮次）。</div></div>
+    <div class=card><h2>典型加速比 · 成功样本中位数</h2><canvas id=c_speedup></canvas><div id=speedup_stat class=muted style="margin-top:6px;font-size:11px"></div><div class=muted style="margin-top:4px;font-size:11px">仅统计解对且测速有效的 session，1.1×为目标线；原始极高值保留，用中位数减少少数极端值对趋势的影响。纵轴自动缩放、上限最多10×，超出顶端的点悬停显示原值；无有效测速轮次不绘点。题目组成变化也会影响趋势。</div></div>
     <div class=card><h2>🧭 去噪 reward 曲线 (扣除 op 组成噪声 · MA7=1个epoch)</h2><canvas id=c_reward_adj></canvas><div id=reward_adj_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
     <div class=card><h2>📚 每 epoch 平均 reward (epoch k = 每题的第 k 次出现 · 每题各一次 · 未满不画)</h2><canvas id=c_epoch_reward></canvas><div id=epoch_reward_stat class=muted style="margin-top:6px;font-size:11px;word-break:break-all"></div></div>
   </div>
@@ -1619,9 +1646,10 @@ function draw(id,series,opt={}){
  if(!all.length){g.fillStyle='#484f58';g.fillText('waiting for data…',W/2-40,H/2);return;}
  let mn=Math.min(...all),mx=Math.max(...all);if(opt.min!=null)mn=Math.min(mn,opt.min);
  if(mn===mx){mx+=1;mn-=1;}const pd=(mx-mn)*0.08;mn-=pd;mx+=pd;
+ if(opt.yRange)[mn,mx]=opt.yRange;
  let xs=[];series.forEach(s=>xs=xs.concat(s.x));const xmn=Math.min(...xs),xmx=Math.max(...xs);
  const px=x=>pad.l+(xmx===xmn?0.5:(x-xmn)/(xmx-xmn))*(W-pad.l-pad.r);
- const py=y=>pad.t+(1-(y-mn)/(mx-mn))*(H-pad.t-pad.b);
+ const py=y=>pad.t+(1-(Math.min(mx,Math.max(mn,y))-mn)/(mx-mn))*(H-pad.t-pad.b);
  // opt.plain: 只要横线的老样式(--grid 原色, 无竖线)
  const axy=H-pad.b,CG=css(opt.plain?'--grid':'--gridline'),CM=css('--muted');
  // x 轴刻度:先算出来,横竖网格线一起画
@@ -1706,6 +1734,14 @@ async function tick(){
    ['turns(mean)',m.operators.mean_turns],
  ].map(([l,v])=>`<div class=kpi><div class=v>${v}</div><div class=l>${l}</div></div>`).join('');
  draw('c_reward',[S(R.reward_std,'#8b949e','std'),S(R.reward_mean,'#0a84ff','mean'),S(R.reward_completed,'#34c759','completed'),MA(R.reward_mean,5,'#ff9500','MA'+MAW)]);
+ const SP=m.round_speedup||{x:[],rate:[],trend:[],passed:[],total:[],valid:[],above_10:[],median_x:[],median:[]};
+ const rateTop=Math.min(100,Math.max(10,Math.ceil(Math.max(0,...SP.rate,...SP.trend)/10)*10));
+ const medianTop=Math.min(10,Math.max(1.5,Math.ceil(Math.max(1.1,...SP.median)*2)/2));
+ draw('c_speedup_target',[S({x:SP.x,y:SP.rate},'#34c759','达标率'),S({x:SP.x,y:SP.trend},'#ff9500','3轮平滑')],{xl:'rollout',unit:'%',yRange:[0,rateTop]});
+ draw('c_speedup',[S({x:SP.median_x,y:SP.median},'#0a84ff','中位数'),S({x:SP.median_x,y:SP.median_x.map(()=>1.1)},'#ff9500','1.1× 目标')],{xl:'rollout',unit:'×',yRange:[0,medianTop]});
+ const si=SP.x.length-1,mi=SP.median_x.length-1;
+ $('speedup_target_stat').textContent=si>=0?`第 ${SP.x[si]} 轮 · 达标 ${SP.passed[si]}/${SP.total[si]} (${fmt(SP.rate[si],1)}%) · 有效测速 ${SP.valid[si]} 个 session`:'历史数据统计中，缺失轮次不补零';
+ $('speedup_stat').textContent=mi>=0?`最近有效第 ${SP.median_x[mi]} 轮 · 中位 ${fmt(SP.median[mi],3)}×；最新第 ${SP.x[si]} 轮 ${SP.above_10[si]} 个测速值超过10×`:'暂无成功且测速有效的训练样本';
  // 每 epoch 平均 reward(只画完整 epoch)
  const ER=((m.health||{}).epoch_reward_adj)||{x:[],raw:[],span:[],N:0};
  draw('c_epoch_reward',[S({x:ER.x,y:ER.raw},'#0a84ff','epoch平均reward')],{xl:'epoch(覆盖全训练集一遍)'});
