@@ -1,11 +1,13 @@
+#!/usr/bin/env bash
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
-CURRENT_IP=${CURRENT_IP:-80.48.5.56}  MASTER_ADDR=${MASTER_ADDR:-80.48.5.56}  NNODES=${NNODES:-2}  NPUS_PER_NODE=${NPUS_PER_NODE:-16}  SOCKET_IFNAME=${SOCKET_IFNAME:-ens1f3} \
+CURRENT_IP=${CURRENT_IP:-80.48.5.56}  MASTER_ADDR=${MASTER_ADDR:-80.48.5.56}  NNODES=${NNODES:-1}  NPUS_PER_NODE=${NPUS_PER_NODE:-16}  SOCKET_IFNAME=${SOCKET_IFNAME:-ens1f3} \
 ACTOR_NUM_GPUS_PER_NODE=16 \
 TRAIN_ENTRY=train.py \
 FEAT_OFFLOAD=1 \
-RESOURCE_LAYOUT=/workspace/vime/scripts/resource_layout.hybrid56cola64infer.yaml \
+RESOURCE_LAYOUT="${SCRIPT_DIR}/resource_layout.hybrid56cola64infer.yaml" \
 ROLLOUT_NODE_IP=80.48.5.56 \
-ROLLOUT_NUM_GPUS=32 \
+ROLLOUT_NUM_GPUS=16 \
 ROLLOUT_NUM_GPUS_PER_ENGINE=2 \
 FEAT_PD_DISAGG=0 \
 VLLM_SERVED_MODEL_NAME=/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020-bf16 \
@@ -25,8 +27,8 @@ no_proxy=127.0.0.1,localhost,80.48.5.56,80.48.5.64,80.48.5.57,.huawei.com,local,
 NO_PROXY=127.0.0.1,localhost,80.48.5.56,80.48.5.64,80.48.5.57,.huawei.com,local,.local \
 TP=1 \
 PP=2 \
-CP=16 \
-EP=16 \
+CP=8 \
+EP=8 \
 POLAR_TRAJECTORY_PG_FLOOR=0.05 \
 POLAR_ATTEMPT_W=0 \
 POLAR_T3A_MASK_MAIN_CHAIN=0 \
@@ -38,7 +40,7 @@ VLLM_USE_FASTOKENS=1 \
 VLLM_ROUTER_PORT=8011 \
 FEAT_TRAIN_EXPANDABLE=1 \
 VIME_EMPTY_CACHE_PER_STEP=1 \
-POLAR_MAX_ACTIVE_SESSIONS=64 \
+POLAR_MAX_ACTIVE_SESSIONS=32 \
 TRANSFORMERS_VERBOSITY=error \
 HCCL_INTER_HCCS_DISABLE=false \
 HCCL_INTRA_ROCE_ENABLE=1 \
@@ -61,7 +63,7 @@ PROFILE_STEP_START=${PROFILE_STEP_START:-1} PROFILE_STEP_END=${PROFILE_STEP_END:
 TENSORBOARD_DIR=${TENSORBOARD_DIR:-/home/docker/logs/prof/$(date +%Y%m%d-%H%M%S)} \
 PROFILE_OP=${PROFILE_OP:-0} \
 PROFILE_RANKS=${PROFILE_RANKS:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15} \
-bash scripts/run-qwen36-35b-polar-multi-pd.sh
+bash "${SCRIPT_DIR}/run-qwen36-35b-polar-multi-pd.sh"
 # ── 冒烟建议:先 NUM_ROLLOUT=2 跑通"建组 → 引擎 offload → 训练模型加载 → 首个 generate →
 #   drain → sleep → train → onload → 权重同步 → resume"全链路,再放大。
 # ── 回退:改用 bash scripts/start_pd.sh(异步分离)即可,两脚本互不影响。

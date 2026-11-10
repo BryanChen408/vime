@@ -24,42 +24,26 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 VIME_ROOT="$(cd -- "${SCRIPT_DIR}/.." &>/dev/null && pwd)"
 cd "${VIME_ROOT}"
 
-# ─── CANN 9.2.0(对齐 PD 参考脚本 run-qwen36-35b-polar-minimal-single-rollout-only-pd.sh)───
-# PD/mooncake 只在这套环境验证过(CANN 9.2.0 + vllm-023 + vllm-ascend-023 + 新编 mooncake)。
+# Environment paths for the vLLM 0.28 / Python 3.12 image.
 ASCEND_ROOT=${ASCEND_ROOT:-/usr/local/Ascend}
-CANN_ROOT=${CANN_ROOT:-${ASCEND_ROOT}/cann}
-CANN_TOOLKIT_ROOT="${ASCEND_ROOT}/ascend-toolkit/cann-9.0.0"
+CANN_ROOT=$(readlink -f "${CANN_ROOT:-${ASCEND_ROOT}/cann}")
+CANN_TOOLKIT_ROOT="${CANN_ROOT}"
 CANN_BIN_DIR="${CANN_ROOT}/bin"
 CANN_LIB_DIR="${CANN_ROOT}/lib64"
 CANN_PYTHON_SITE_PACKAGES="${CANN_ROOT}/python/site-packages"
 CANN_TBE_DIR="${CANN_ROOT}/opp/built-in/op_impl/ai_core/tbe"
 source "${CANN_ROOT}/set_env.sh"
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# 必须在 set_env.sh **之后** 覆盖(ops_legacy 被拷到 9.2.0 树下)
 export ASCEND_OPP_PATH="${CANN_ROOT}/opp"
 export ASCEND_HOME_PATH="${CANN_ROOT}"
 export ASCEND_TOOLKIT_HOME="${CANN_ROOT}"
-
-# [GDN 训练算子 2026-08-05] Megatron 侧 GDN 前向要 aclnnRecomputeWUFwd
-# (MindSpeed/mindspeed/ops/chunk_gated_delta_rule.py:145 → torch.ops.npu.npu_recompute_w_u_fwd,
-#  op 由 site-packages/fla_npu 的 C++ 扩展注册)。该符号**只**存在于 CANN **9.0.0** 的 vendor 包:
-#    cann-9.0.0/opp/vendors/custom_transformer/op_api/lib/libcust_opapi.so
-#  而 cann-9.0.0/opp/vendors/ 是空的(Aug 3 切 CANN 时没带过来),ASCEND_OPP_PATH 指 9.2.0 →
-#  训练一跑 GDN 就 "aclnnRecomputeWUFwd ... not in libopapi.so"。rollout-only 碰不到,故此前没暴露。
-# torch_npu 从 ${ASCEND_CUSTOM_OPP_PATH}/op_api/lib/libcust_opapi.so 加载(libtorch_npu.so 内字符串
-#  ASCEND_CUSTOM_OPP_PATH + /op_api/lib/ + libcust_opapi.so),所以这里指到 **vendor 目录本身**。
-# 实测:设了它符号即可解析并进入 kernel(9.0.0 kernel × 9.2.0 runtime 未见加载期不兼容)。
-ASCEND_CUSTOM_OPP_PATH=${ASCEND_CUSTOM_OPP_PATH:-/usr/local/Ascend/cann-9.0.0/opp/vendors/fla_npu_transformer}
-if [ -f "${ASCEND_CUSTOM_OPP_PATH}/op_api/lib/libcust_opapi.so" ]; then
-   export ASCEND_CUSTOM_OPP_PATH
-   echo "[env] ASCEND_CUSTOM_OPP_PATH=${ASCEND_CUSTOM_OPP_PATH} (GDN aclnnRecomputeWUFwd)"
-else
-   echo "[FATAL] GDN 自定义算子包缺失: ${ASCEND_CUSTOM_OPP_PATH}/op_api/lib/libcust_opapi.so" >&2
-   echo "        训练侧 GDN 前向会崩。确认 CANN 9.0.0 的 custom_transformer vendor 包在位。" >&2
+export ASCEND_CUSTOM_OPP_PATH=${ASCEND_CUSTOM_OPP_PATH:-${CANN_ROOT}/opp/vendors/custom_transformer}
+if [ ! -f "${ASCEND_CUSTOM_OPP_PATH}/op_api/lib/libcust_opapi.so" ]; then
+   echo "[FATAL] GDN operator library missing: ${ASCEND_CUSTOM_OPP_PATH}/op_api/lib/libcust_opapi.so" >&2
    exit 1
 fi
 for d in "${CANN_BIN_DIR}" "${CANN_LIB_DIR}" "${CANN_PYTHON_SITE_PACKAGES}"; do
-   [ -e "${d}" ] || { echo "[FATAL] Required CANN path missing: ${d}" >&2; exit 1; }
+   [ -e "$d" ] || { echo "[FATAL] Required CANN path missing: $d" >&2; exit 1; }
 done
 
 # ─── 运行标识 / 多节点 ───
@@ -113,35 +97,12 @@ FEAT_PD_DISAGG=${FEAT_PD_DISAGG:-1}
 
 # ─── 环境 ───
 export PYTHONBUFFERED=16
-# 前置 site-packages = 新编 mooncake;vllm-023/vllm-ascend-023 = PD 验证过的那套(对齐 PD 参考脚本)
-# [2026-08-14] 这里**不能**再列 /workspace/vllm 与 /workspace/vllm-ascend:
-#   023 那套是 pip install -e 装的,靠 site-packages 的 __editable__ finder 提供
-#   (vllm→/workspace/vllm-023,vllm_ascend→/workspace/vllm-ascend-023)。而该 finder 是
-#   sys.meta_path.append() 注册的(finder:76)→ 排在内置 PathFinder **之后**,于是
-#   PYTHONPATH 里显式写的非 023 目录会把它整个遮蔽掉。
-#   rollout 节点(.64)上这两个非 023 目录恰好存在 → 引擎加载 vllm-ascend 的
-#   mooncake_connector(2632 行,缺 _handle_peer_requests / set_xfer_handshake_metadata_*),
-#   PD 交接握不上手:prefill 返回合法 kv_transfer_params 后 decode 永不拉 KV,
-#   proxy 的 preflight 永久挂死(timeout=None)→ 8011 不 ready → rollout 全量 drop。
-#   旧 rollout 机上没有这两个目录,遮蔽不成立,所以同样的脚本在那边是好的。
-export PYTHONPATH="/usr/local/lib/python3.11/site-packages:/workspace/Megatron-LM:${VIME_ROOT}:${CANN_PYTHON_SITE_PACKAGES}:${CANN_TBE_DIR}:${CANN_TOOLKIT_ROOT}/python/site-packages:${PYTHONPATH:-}"
-# [2026-08-14] 必须 0.23.0,且必须与上面的 PYTHONPATH 配套改:
-#   /workspace/vllm-023=0.23.0(有 expert_map_manager) /workspace/vllm=0.21.0(没有);
-#   两棵 vllm-ascend 都要 0.23 的 API。vllm_ascend.utils.vllm_version_is(utils.py:610)
-#   **优先读这个 env**、而不是 vllm.__version__,于是它直接决定 patch 走哪个分支:
-#     patch_dp_device_ids.py:33  if not vllm_version_is("0.23.0"): <取 0.23 才有的符号>
-#   写 0.21.0 → 门控取反 → AttributeError: get_physical_gpu_ids_for_local_dp_rank。
-#   (0.21.0 是配 /workspace/vllm 那套错误组合时打的补丁,PYTHONPATH 修好后必须跟着回来。)
-export VLLM_VERSION=0.23.0  # 与 /workspace/vllm-023 的真实版本一致
+# Resolve the 0.28 source trees; use this image's Python site-packages.
+export PYTHONPATH="${VIME_ROOT}:/workspace/vllm:/workspace/vllm-ascend:/workspace/Megatron-LM:/workspace/MindSpeed:${CANN_PYTHON_SITE_PACKAGES}:${CANN_TBE_DIR}:${PYTHONPATH:-}"
+export VLLM_VERSION=0.28.0
 export PATH="${CANN_BIN_DIR}:${PATH:-}"
-export LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${CANN_LIB_DIR}:${CANN_TOOLKIT_ROOT}/x86_64-linux/lib64:${CANN_TOOLKIT_ROOT}/x86_64-linux/devlib:${CANN_TOOLKIT_ROOT}/opp/lib64:${CANN_TOOLKIT_ROOT}/opp/lib64/plugin/opskernel:${LD_LIBRARY_PATH:-}"
-# Ascend 自定义 MoE 训练算子(--moe-grouped-gemm 用)。本容器两处都不存在 → ld 直接跳过、回退原生实现,
-# 保留是为了镜像里存在时行为不变。
-export LD_LIBRARY_PATH="${CANN_ROOT}/opp/vendors/custom_transformer/op_api/lib:/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/op_api/lib:${LD_LIBRARY_PATH}"
-# [复核-D 保留 2026-07-14] Ascend 自定义 MoE 训练算子库(moe_grouped_matmul/grouped_matmul_swiglu/swiglu)。
-#   slime 在同名脚本 run-qwen36-35b-polar-minimal.sh:52 设的就是这条 identical 路径 → 参考正确,保留。
-#   --moe-grouped-gemm 用它;此路径在本容器不存在时被 ld 直接跳过 → 回退原生实现(不崩,仅性能),故当前 inert。
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/op_api/lib/:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${CANN_LIB_DIR}:${CANN_TOOLKIT_ROOT}/x86_64-linux/lib64:${CANN_TOOLKIT_ROOT}/opp/lib64:${CANN_TOOLKIT_ROOT}/opp/lib64/plugin/opskernel:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${ASCEND_CUSTOM_OPP_PATH}/op_api/lib:${LD_LIBRARY_PATH}"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HYDRA_FULL_ERROR=1
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -243,7 +204,7 @@ CKPT_ARGS=(
    --ref-load ${REF_LOAD:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020_torch_dist}
    --save ${SAVE:-/workspace/Qwen3.6-35B-A3B_vime_polar}/
    --save-hf "${SAVE_HF:-/workspace/Qwen3.6-35B-A3B_vime_polar/rollout_{rollout_id}}"
-   --save-interval 5
+   --save-interval 105
    --no-save-optim
    --megatron-to-hf-mode raw
    # FEAT_OPT2=1 → --optimization-level 2(对齐 slime 默认,激活 MindSpeed level-2 fusion,含 moe-permute
