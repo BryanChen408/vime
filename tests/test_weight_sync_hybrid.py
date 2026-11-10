@@ -45,7 +45,7 @@ def test_extension_has_no_attr_conflict_with_npu_worker():
     不得与 worker 类已有属性冲突)。NPUWorker 在纯 CPU 测试进程里不可导入
     (运行态依赖),故用 AST 取两边的方法集合 —— 比 import 更稳,且语义等价。
     """
-    import vime.backends.megatron_utils.update_weight.update_weight_from_tensor as uwft
+    import vime.backends.vllm_utils.colocate_worker as uwft
 
     ext_attrs = {
         n
@@ -159,7 +159,7 @@ def _run_chunked_ipc_reload(clone_on_receive: bool, garbage_between_chunks: bool
     """
     from vllm.model_executor.model_loader.reload import layerwise as lw
 
-    from vime.backends.megatron_utils.update_weight import update_weight_from_tensor as uwft
+    from vime.backends.vllm_utils import colocate_worker as uwft
 
     n = 64
     model = _ToyModel(n)
@@ -240,6 +240,12 @@ def test_ipc_borrowed_tensor_lifetime_with_clone():
 # ─── 5. 共享专家校验的就绪门控(run 172029 .64 失败根因) ───────────────────────
 def _ready_gate(se_module):
     """以最小 fake 调用 vllm-ascend 的就绪门控(不构造 AscendFusedMoE)。"""
+    import vllm
+
+    if vllm.__version__.split("+")[0].startswith("0.28."):
+        from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
+
+        return AscendSharedExperts._weights_ready_for_validation(types.SimpleNamespace(layer=se_module))
     from vllm_ascend.ops.fused_moe.fused_moe_0_23_0 import AscendFusedMoE
 
     fake_self = types.SimpleNamespace(_shared_experts=se_module)
@@ -301,11 +307,20 @@ def test_dist_init_port_env_injection():
     assert env["VLLM_DIST_INIT_PORT"] == "45000"
 
 
-def test_vllm_executor_honors_dist_init_port_env():
-    """vllm-023 multiproc_executor 必须读 VLLM_DIST_INIT_PORT 并回退 get_open_port。"""
-    src = open("/workspace/vllm-023/vllm/v1/executor/multiproc_executor.py").read()
-    assert 'os.environ.get("VLLM_DIST_INIT_PORT"' in src
-    assert "or get_open_port()" in src
+def test_vllm_executor_uses_collision_safe_store():
+    """0.23 uses allocated TCP ports; 0.28 uses FileStore on Ascend."""
+    from pathlib import Path
+    import vllm
+
+    src = (Path(vllm.__file__).parent / "v1/executor/multiproc_executor.py").read_text()
+    if vllm.__version__.split("+")[0].startswith("0.28."):
+        from vllm.v1.executor.multiproc_executor import aiter_requires_tcp_store
+
+        assert not aiter_requires_tcp_store()
+        assert "distributed_init_method = get_file_store_init_method()" in src
+    else:
+        assert 'os.environ.get("VLLM_DIST_INIT_PORT"' in src
+        assert "or get_open_port()" in src
 
 
 def test_cursor_allocation_unique_ports_per_node():

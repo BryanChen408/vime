@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import ipaddress
+import json
 import logging
 import multiprocessing
 import os
@@ -30,6 +31,11 @@ from vime.utils.common import is_npu
 logger = logging.getLogger(__name__)
 
 _MEMORY_CONTROL_TIMEOUT_SECONDS = 120
+
+
+def _uses_vllm028_weight_api() -> bool:
+    import vllm
+    return is_npu() and vllm.__version__.split("+")[0].startswith("0.28.")
 
 _spawn_ctx = multiprocessing.get_context("spawn")
 
@@ -589,10 +595,10 @@ def build_vllm_cmd_and_env(server_args: dict[str, Any]) -> tuple[list[str], dict
     worker_type = server_args.get("worker_type", "regular")
     disagg_backend = getattr(args, "disaggregation_backend", "nixl")
 
-    if _colocated_engine and "--worker-extension-cls" not in cmd:
+    if (_colocated_engine or (is_npu() and _uses_vllm028_weight_api())) and "--worker-extension-cls" not in cmd:
         cmd += [
             "--worker-extension-cls",
-            "vime.backends.megatron_utils.update_weight.update_weight_from_tensor.vLLMColocateWorkerExtension",
+            "vime.backends.vllm_utils.colocate_worker.vLLMColocateWorkerExtension",
         ]
 
     if worker_type in ("prefill", "decode") and topology.node_rank == 0:
@@ -609,6 +615,15 @@ def build_vllm_cmd_and_env(server_args: dict[str, Any]) -> tuple[list[str], dict
     _rp = os.environ.get("VLLM_REASONING_PARSER")
     if _rp and "--reasoning-parser" not in cmd:
         cmd += ["--reasoning-parser", _rp]
+    # The 0.23 NZ environment switch became an additional-config field in 0.28.
+    if _uses_vllm028_weight_api() and is_npu() and "VLLM_ASCEND_ENABLE_NZ" in os.environ:
+        additional = getattr(args, "vllm_additional_config", None) or {}
+        if isinstance(additional, str):
+            additional = json.loads(additional)
+        additional = dict(additional)
+        additional.setdefault("weight_nz_mode", int(os.environ["VLLM_ASCEND_ENABLE_NZ"]))
+        cmd += ["--additional-config", json.dumps(additional)]
+
     _forward_vllm_cli_args(args, cmd)
 
     # 4) served-model-name 固定别名(20260824 no_completions 根因实锤):
@@ -1128,6 +1143,11 @@ class VLLMEngine(RayActor):
         logger.info("[WSYNC-DBG] start_weight_update entry rank=%s node_rank=%s http_base=%s ckpt=%s",
                     getattr(self, "rank", "?"), getattr(self, "node_rank", "?"),
                     self._http_base(), is_checkpoint_format)
+        if _uses_vllm028_weight_api():
+            return self._make_request("collective_rpc", {
+                "method": "vime_start_weight_update",
+                "kwargs": {"is_checkpoint_format": is_checkpoint_format},
+            })
         return self._make_request("start_weight_update", {"is_checkpoint_format": is_checkpoint_format})
 
     def finish_weight_update(self) -> dict:
@@ -1137,6 +1157,8 @@ class VLLMEngine(RayActor):
         ``update_weights_from_tensor`` (the IPC data-carrying RPC), matching slime's
         single-RPC version-with-data semantics.
         """
+        if _uses_vllm028_weight_api():
+            return self._make_request("collective_rpc", {"method": "vime_finish_weight_update", "kwargs": {}})
         return self._make_request("finish_weight_update", {})
 
     def check_weights(self, action: str):

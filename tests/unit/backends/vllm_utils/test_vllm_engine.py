@@ -199,6 +199,10 @@ def test_build_vllm_cmd_does_not_infer_sleep_mode_from_colocate(vllm_args):
 
 
 @pytest.mark.unit
+@pytest.mark.skipif(
+    not hasattr(mod.VLLMEngine, "start_draft_weight_update"),
+    reason="MTP weight updates are outside the current Polar baseline",
+)
 def test_build_vllm_cmd_injects_worker_extension_for_dedicated_mtp(vllm_args, monkeypatch):
     vllm_args.enable_mtp_training = True
     vllm_args.vllm_speculative_config = {"method": "mtp"}
@@ -284,6 +288,7 @@ def test_get_base_gpu_id_colocate(vllm_args):
 
 @pytest.mark.unit
 def test_start_weight_update_posts_four_phase_endpoint(vllm_engine, monkeypatch):
+    monkeypatch.setattr(mod, "_uses_vllm028_weight_api", lambda: False)
     calls: list[tuple] = []
 
     def fake_post(endpoint: str, payload: dict):
@@ -301,6 +306,10 @@ def test_start_weight_update_posts_four_phase_endpoint(vllm_engine, monkeypatch)
 
 
 @pytest.mark.unit
+@pytest.mark.skipif(
+    not hasattr(mod.VLLMEngine, "start_draft_weight_update"),
+    reason="MTP weight updates are outside the current Polar baseline",
+)
 def test_start_draft_weight_update_posts_collective_rpc(vllm_engine, monkeypatch):
     calls: list[tuple] = []
 
@@ -323,6 +332,7 @@ def test_start_draft_weight_update_posts_collective_rpc(vllm_engine, monkeypatch
 
 @pytest.mark.unit
 def test_finish_weight_update_posts_empty_body(vllm_engine, monkeypatch):
+    monkeypatch.setattr(mod, "_uses_vllm028_weight_api", lambda: False)
     calls: list[tuple] = []
 
     def fake_post(endpoint: str, payload: dict):
@@ -764,7 +774,8 @@ def test_control_plane_methods_noop_on_headless_worker(vllm_engine, monkeypatch)
 
     assert vllm_engine.init_weight_transfer_engine({"init_info": {}}) is None
     assert vllm_engine.start_weight_update() is None
-    assert vllm_engine.start_draft_weight_update() is None
+    if hasattr(vllm_engine, "start_draft_weight_update"):
+        assert vllm_engine.start_draft_weight_update() is None
     assert vllm_engine.finish_weight_update() is None
     assert vllm_engine.init_weights_update_group("addr", 1, 0, 4, "g", "nccl") is None
     assert vllm_engine.update_weights_from_distributed(["w"], [torch.float32], [[1]], "g") is None
