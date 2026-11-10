@@ -571,3 +571,30 @@ def test_dispose_retries_ambiguous_quiesce_and_always_stops_local_worker(monkeyp
 
     assert replies == []
     assert stopped == [True]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [None, "", "short error", "x" * 2000, "x" * 2001, "RayTaskError: " + "栈" * 3000 + "NPU OOM"],
+    ids=["none", "empty", "short", "at_limit", "over_limit", "long_unicode"],
+)
+def test_policy_failure_reason_fits_polar_limit(monkeypatch, reason):
+    context = _transition_context(engines={"engine-000": "7"})
+    monkeypatch.setattr(rollout, "_process_policy_transition", context)
+    calls = []
+
+    def post(args, path, *, json_payload, transition_id):
+        sent = json_payload["reason"]
+        assert 0 < len(sent) <= 2000
+        if reason and len(reason) > 2000:
+            assert sent == reason[:980] + "\n...[truncated]...\n" + reason[-1000:]
+        else:
+            assert sent == (reason or "VIME weight-update outcome is unknown")
+        assert transition_id == context.transition_id
+        calls.append(path)
+        return _transition_payload(context, "recovery_required")
+
+    monkeypatch.setattr(rollout, "_post_policy_control", post)
+    rollout.fail_policy_update(_args(polar_policy_transition_enabled=True), 1, reason)
+    assert calls == [f"/rollout/admin/policy-transitions/{context.transition_id}/fail"]
+    assert rollout._process_policy_transition is context

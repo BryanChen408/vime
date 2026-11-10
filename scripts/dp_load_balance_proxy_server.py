@@ -171,7 +171,7 @@ class ServerState:
     def __init__(self, host, port):
         self.host = host
         self.port = port
-        self.url = f"http://{host}:{port}/v1"
+        self.url = f"http://{host}:{port}"
         self.client = httpx.AsyncClient(
             timeout=None,
             base_url=self.url,
@@ -883,6 +883,23 @@ class InstanceInfo:
     server_state: ServerState
 
 
+async def _close_response_and_release(response, instance_info):
+    closing = asyncio.create_task(response.aclose()) if response is not None else None
+    cancelled = False
+    try:
+        if closing is not None:
+            while not closing.done():
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    cancelled = True
+            closing.result()
+    finally:
+        proxy_state.release_server(instance_info.server_idx, instance_info.priority_score)
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 async def _handle_completions(api: str, request: Request):
     instance_info = None
     response = None
@@ -926,9 +943,7 @@ async def _handle_completions(api: str, request: Request):
                     instance_info.request_id,
                 )
             finally:
-                await response.aclose()
-                # After streaming done, release tokens
-                proxy_state.release_server(instance_info.server_idx, instance_info.priority_score)
+                await _close_response_and_release(response, instance_info)
 
         streaming_response = StreamingResponse(generate_stream(), media_type="application/json")
         # From here the stream generator owns response close + load release.
@@ -946,21 +961,25 @@ async def _handle_completions(api: str, request: Request):
         # The client can disconnect while we are still connecting/waiting for upstream
         # headers. The original handler leaked active_tokens in that path forever.
         if release_in_handler and instance_info is not None:
-            if response is not None:
-                await response.aclose()
-            proxy_state.release_server(instance_info.server_idx, instance_info.priority_score)
+            await _close_response_and_release(response, instance_info)
 
 
 @app.post("/v1/completions")
 @with_cancellation
 async def handle_completions(request: Request):
-    return await _handle_completions("/completions", request)
+    return await _handle_completions("/v1/completions", request)
 
 
 @app.post("/v1/chat/completions")
 @with_cancellation
 async def handle_chat_completions(request: Request):
-    return await _handle_completions("/chat/completions", request)
+    return await _handle_completions("/v1/chat/completions", request)
+
+
+@app.post("/inference/v1/generate")
+@with_cancellation
+async def handle_generate(request: Request):
+    return await _handle_completions("/inference/v1/generate", request)
 
 
 @app.get("/healthcheck")

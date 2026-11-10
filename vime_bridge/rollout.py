@@ -443,10 +443,14 @@ def fail_policy_update(args: Any, policy_version: int, reason: str | None = None
         return
     transition = _require_policy_transition(policy_version)
     transition_id = transition.transition_id
+    reason = reason or "VIME weight-update outcome is unknown"
+    # Polar limits reasons to 2000 characters; retain the exception and root cause.
+    if len(reason) > 2000:
+        reason = reason[:980] + "\n...[truncated]...\n" + reason[-1000:]
     payload = _post_policy_control(
         args,
         f"/rollout/admin/policy-transitions/{transition_id}/fail",
-        json_payload={"reason": reason or "VIME weight-update outcome is unknown"},
+        json_payload={"reason": reason},
         transition_id=transition_id,
     )
     if payload.get("phase") == "serving":
@@ -1544,6 +1548,18 @@ def _synthetic_session_pool_task_result(accumulator: _SessionGroupAccumulator) -
     )
 
 
+def _early_group_rejection_reason(config, accumulator) -> str | None:
+    if config.min_complete_accept_fraction <= 0 or accumulator.complete:
+        return None
+    valid = sum(_completed_trainable_session_count(slot.task_result, slot.samples)
+                for slot in accumulator.slots.values())
+    remaining = accumulator.group_size - accumulator.completed_count
+    required = math.ceil(accumulator.group_size * config.min_complete_accept_fraction)
+    if valid + remaining < required:
+        return f"group cannot reach acceptance: valid={valid} remaining={remaining} required={required}"
+    return None
+
+
 def _completed_group_from_session_accumulator(
     config: PolarSlimeConfig,
     accumulator: _SessionGroupAccumulator,
@@ -1830,6 +1846,9 @@ class AsyncPolarRolloutWorker:
         self.config = resolve_polar_slime_config(args)
         batch_size = int(getattr(args, "rollout_batch_size", 1) or 1)
         self._ready_groups: dict[int, _ReadyGroup] = {}
+        self._rejected_group_ids: set[int] = set()
+        self._discarding_task_ids: set[str] = set()
+        self._discard_cleanup_jobs: dict[int, asyncio.Task] = {}
         self.deferred_queue: queue.Queue[_DeferredGroup] = queue.Queue()
         self._running = True
         self._thread: threading.Thread | None = None
@@ -2012,6 +2031,8 @@ class AsyncPolarRolloutWorker:
                 group_id = next(iter(self._ready_groups))
                 ready = self._ready_groups.pop(group_id)
                 self._ready_group_count = len(self._ready_groups)
+                if group_id in self._rejected_group_ids:
+                    continue
 
             if ready.dropped:
                 continue
@@ -2229,6 +2250,10 @@ class AsyncPolarRolloutWorker:
                                     max_tokens=_resolve_max_tokens(self.args),
                                 )
                                 self._inc_metric("polar/session_pool/completed_sessions")
+                                rejection = _early_group_rejection_reason(self.config, accumulator)
+                                if rejection is not None:
+                                    self._drop_session_pool_group(accumulator, rejection,
+                                        category_metric="polar/dropped_low_complete_fraction_groups")
                         except Exception as exc:
                             logger.warning(
                                 "Dropping Polar session_pool group %s after unit %s failed: %s",
@@ -2243,6 +2268,10 @@ class AsyncPolarRolloutWorker:
                                     "hard unit failure",
                                     category_metric="polar/dropped_failed_groups",
                                 )
+
+                    for accumulator in open_groups.values():
+                        if accumulator.rejected_reason is not None:
+                            self._start_group_discard_cleanup(accumulator)
 
                     await self._poll_session_pool_run_release(
                         release_client,
@@ -2718,6 +2747,44 @@ class AsyncPolarRolloutWorker:
             finally:
                 open_groups.pop(group_id, None)
 
+    def _start_group_discard_cleanup(self, accumulator) -> None:
+        if accumulator.group_id in self._discard_cleanup_jobs:
+            return
+        # Completed slots have already returned a final result. Fence outstanding submissions only.
+        ids = [_make_session_pool_task_id(accumulator.parent_task_id,
+                   group_id=accumulator.group_id, sample_pos=pos)
+               for pos in range(accumulator.submitted_count) if pos not in accumulator.slots]
+        if not ids:
+            return
+        with self._state_lock:
+            self._discarding_task_ids.update(ids)
+        self._discard_cleanup_jobs[accumulator.group_id] = asyncio.create_task(
+            self._finish_group_discard_cleanup(accumulator.group_id, ids),
+            name=f"polar-discard-group-{accumulator.group_id}",
+        )
+
+    async def _finish_group_discard_cleanup(self, group_id, task_ids) -> None:
+        delay = 0.5
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            while self._running:
+                try:
+                    response = await client.post(
+                        f"{self.config.rollout_server_url}/rollout/admin/tasks/cancel",
+                        json={"task_ids": task_ids, "reason": "group_unacceptable"},
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+                    if payload.get("all_acknowledged") is True and payload.get("cleanup_confirmed") is True:
+                        with self._state_lock:
+                            self._discarding_task_ids.difference_update(task_ids)
+                        self._inc_metric("polar/session_pool/discard_cleaned_sessions", len(task_ids))
+                        return
+                    logger.warning("Group %s cleanup pending; reserved sessions=%s", group_id, len(task_ids))
+                except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+                    logger.warning("Group %s cleanup not confirmed: %s", group_id, exc)
+                await asyncio.sleep(delay)
+                delay = min(5.0, delay * 2)
+
     def _drop_session_pool_group(
         self,
         accumulator: _SessionGroupAccumulator,
@@ -2794,8 +2861,8 @@ class AsyncPolarRolloutWorker:
         run_pending: set[str],
     ) -> int:
         if self.config.session_pool_release_on_postrun:
-            return len(run_pending)
-        return len(active)
+            return len(run_pending | self._discarding_task_ids)
+        return len({unit.task_id for unit in active.values()} | self._discarding_task_ids)
 
     def _session_pool_owned_group_count(
         self,
@@ -2920,13 +2987,16 @@ class AsyncPolarRolloutWorker:
 
     def _mark_group_ready(self, completed: _CompletedGroup) -> None:
         with self._state_lock:
+            if completed.group_id in self._rejected_group_ids:
+                return
             self._ready_groups[completed.group_id] = _ReadyGroup(completed=completed)
             self._ready_group_count = len(self._ready_groups)
         self._inc_metric("polar/completed_groups")
 
     def _mark_group_dropped(self, group_id: int) -> None:
         with self._state_lock:
-            self._ready_groups.setdefault(group_id, _ReadyGroup(dropped=True))
+            self._rejected_group_ids.add(group_id)
+            self._ready_groups[group_id] = _ReadyGroup(dropped=True)
             self._ready_group_count = len(self._ready_groups)
 
     def _next_group_for_submission(self) -> _DeferredGroup | None:
