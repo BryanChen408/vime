@@ -483,6 +483,48 @@ def fail_policy_update(args: Any, policy_version: int, reason: str | None = None
     logger.error("Polar transition %s is fail-closed: %s", transition_id, payload)
 
 
+def interrupt_rollout(args: Any) -> None:
+    """Driver-side stop, independent of a RolloutManager blocked in generate."""
+    namespace = _policy_namespace(args)
+    base = _resolve_rollout_url(args)
+    timeout = _policy_control_timeout(args)
+    with httpx.Client(timeout=timeout) as client:
+        response = client.get(f"{base}/rollout/status")
+        response.raise_for_status()
+        admission = response.json().get("policy_admission", {})
+        # A replacement run must never be paused or cancelled by an old driver.
+        if admission.get("active_namespace") != namespace:
+            logger.warning("Skip interrupt cleanup: active Polar namespace belongs to another run")
+            return
+        transition_id = admission.get("transition_id")
+        if not transition_id:
+            return
+        response = client.get(f"{base}/rollout/admin/policy-transitions/{transition_id}")
+        response.raise_for_status()
+        record = response.json()
+        if record.get("policy_namespace") != namespace:
+            return
+        if record.get("phase") == "quiesced":
+            return
+        if record.get("phase") == "serving":
+            payload = _post_policy_control(
+                args, "/rollout/admin/policy/quiesce",
+                json_payload={"policy_namespace": namespace, "epoch": admission["active_epoch"]},
+                transition_id=transition_id,
+            )
+            if payload.get("phase") != "quiesced":
+                raise PolarRolloutSchedulerError(f"Interrupted run is not quiesced: {payload}")
+        else:
+            # A partially applied weight update must stay closed, never roll back
+            # to serving after the training driver has stopped.
+            payload = _post_policy_control(
+                args, f"/rollout/admin/policy-transitions/{transition_id}/fail",
+                json_payload={"reason": "VIME driver interrupted"}, transition_id=transition_id,
+            )
+            if payload.get("phase") != "recovery_required":
+                raise PolarRolloutSchedulerError(f"Interrupted update is not fail-closed: {payload}")
+
+
 def dispose_rollout(args: Any) -> None:
     """Stop local admission and durably quiesce Polar before the Ray actor exits."""
     if not _policy_transition_enabled(args):

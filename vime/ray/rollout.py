@@ -565,6 +565,14 @@ class RolloutManager:
         """All node-0 engines across all servers / models."""
         return [e for srv in self.servers.values() for e in srv.engines]
 
+    def get_shutdown_engines(self):
+        """Snapshot this job's owned engines before generate can occupy the actor."""
+        if self.args.rollout_external:
+            return []
+        return [engine for server in self.servers.values()
+                for group in server.server_groups for engine in group.all_engines
+                if engine is not None]
+
     def get_updatable_engines_and_lock(self):
         """Return engines eligible for weight updates.
 

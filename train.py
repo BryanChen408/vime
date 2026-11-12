@@ -28,6 +28,21 @@ def _finish_rollout_memory_handoff(args, actor_model, rollout_manager) -> None:
 
 
 def train(args):
+    from vime.utils.driver_shutdown import install_driver_signal_handlers, cleanup_interrupted_driver
+
+    install_driver_signal_handlers()
+    resources = {}
+    try:
+        return _train(args, resources)
+    except (KeyboardInterrupt, SystemExit):
+        logger.warning("Training interrupted; cleaning up this run")
+        cleanup_interrupted_driver(args, resources)
+        raise
+
+
+def _train(args, resources):
+    from vime.utils.driver_shutdown import install_driver_signal_handlers
+
     configure_logger()
     durable_polar_boundary = bool(
         getattr(args, "polar_policy_transition_enabled", False)
@@ -39,11 +54,15 @@ def train(args):
         )
     # allocate the GPUs
     pgs = create_placement_groups(args)
+    install_driver_signal_handlers()
     init_tracking(args)
 
     # create the rollout manager, with vLLM engines inside.
     # need to initialize rollout manager first to calculate num_rollout
     rollout_manager, num_rollout_per_epoch = create_rollout_manager(args, pgs["rollout"])
+    resources["rollout_manager"] = rollout_manager
+    resources["engines"] = ray.get(rollout_manager.get_shutdown_engines.remote())
+    install_driver_signal_handlers()
 
     # Update primary W&B with vLLM metrics endpoint now that servers are up.
     router_addr = ray.get(rollout_manager.get_metrics_router_addr.remote())
@@ -51,6 +70,8 @@ def train(args):
 
     # create the actor and critic models
     actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
+    # Restore after initialization too, in case a lazy backend import replaced them.
+    install_driver_signal_handlers()
 
     initial_boundary_attempted = False
     try:
