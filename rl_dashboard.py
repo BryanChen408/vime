@@ -431,7 +431,7 @@ def _rollouts_per_epoch():
         return c["data"]
     ep = 7
     try:
-        out = subprocess.run(["pgrep", "-f", "train_async.py"],
+        out = subprocess.run(["pgrep", "-f", TRAIN_PROCESS_PATTERN],
                              capture_output=True, text=True, timeout=3)
         pid = out.stdout.split()[0] if out.stdout.strip() else None
         if pid:
@@ -458,7 +458,7 @@ def _train_set_size():
         return c["data"]
     n = 0
     try:
-        out = subprocess.run(["pgrep", "-f", "train_async.py"],
+        out = subprocess.run(["pgrep", "-f", TRAIN_PROCESS_PATTERN],
                              capture_output=True, text=True, timeout=3)
         pid = out.stdout.split()[0] if out.stdout.strip() else None
         if pid:
@@ -802,7 +802,7 @@ def num_rollout_total():
     if _NUM_ROLLOUT:
         return _NUM_ROLLOUT
     try:
-        out = subprocess.run(["pgrep", "-af", "train_async.py"],
+        out = subprocess.run(["pgrep", "-af", TRAIN_PROCESS_PATTERN],
                              capture_output=True, text=True, timeout=3).stdout
         m = re.search(r"--num-rollout\s+(\d+)", out)
         if m:
@@ -1173,7 +1173,7 @@ def _eval_set_total():
         return c["data"]
     total = 0
     try:
-        out = subprocess.run(["pgrep", "-f", "train_async.py"],
+        out = subprocess.run(["pgrep", "-f", TRAIN_PROCESS_PATTERN],
                              capture_output=True, text=True, timeout=3)
         pid = out.stdout.split()[0] if out.stdout.strip() else None
         cfg = None

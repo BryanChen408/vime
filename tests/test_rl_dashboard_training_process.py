@@ -135,3 +135,33 @@ def test_log_frontend_retries_busy_background_reads():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_sync_training_configuration_is_read_from_its_process(tmp_path, monkeypatch):
+    import builtins
+    import io
+
+    data = tmp_path / "operators.jsonl"
+    data.write_text("{}\n" * 33)
+    args = ["python3", "train.py", "--prompt-data", str(data),
+            "--rollout-batch-size", "16", "--num-rollout", "200"]
+    real_open = builtins.open
+
+    def fake_open(path, *a, **kw):
+        if str(path) == "/proc/101/cmdline":
+            return io.BytesIO("\0".join(args).encode())
+        return real_open(path, *a, **kw)
+
+    def fake_run(command, **kwargs):
+        assert command[-1] == rl_dashboard.TRAIN_PROCESS_PATTERN
+        text = "101 " + " ".join(args) if "-af" in command else "101\n"
+        return subprocess.CompletedProcess(command, 0, stdout=text)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(rl_dashboard.subprocess, "run", fake_run)
+    monkeypatch.setattr(rl_dashboard, "_NUM_ROLLOUT", None)
+    monkeypatch.setitem(rl_dashboard.STATE, "epoch_cache", {"ts": 0, "data": 0})
+    monkeypatch.setitem(rl_dashboard.STATE, "trainset_cache", {"ts": 0, "data": 0})
+    assert rl_dashboard._rollouts_per_epoch() == 3
+    assert rl_dashboard._train_set_size() == 33
+    assert rl_dashboard.num_rollout_total() == 200
