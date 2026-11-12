@@ -261,6 +261,45 @@ fi
 # Online MTP is opt-in so this shared launcher keeps its non-MTP baseline.
 # The sync MTP entrypoint sets FEAT_MTP=1 and FEAT_MTP_TRAIN=1; callers can
 # override the layer count or loss scale without reconstructing VIME_EXTRA_ARGS.
+# Frozen DSpark is inference-only; do not enable Megatron MTP training.
+if [ "${FEAT_DSPARK:-0}" = "1" ]; then
+   if [ "${FEAT_PD_DISAGG:-0}" = "1" ]; then
+      echo "[FATAL] Frozen DSpark sleep integration currently requires FEAT_PD_DISAGG=0" >&2
+      exit 1
+   fi
+   if [ "${FEAT_MTP:-0}" = "1" ]; then
+      echo "[FATAL] Frozen DSpark cannot be combined with FEAT_MTP" >&2
+      exit 1
+   fi
+   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/step_00001200}
+   DSPARK_NUM_TOKENS=${DSPARK_NUM_TOKENS:-8}
+   DSPARK_WINDOW_SIZE=${DSPARK_WINDOW_SIZE:-1024}
+   VLLM_MAX_NUM_SEQS=${VLLM_MAX_NUM_SEQS:-4}
+   [ -f "${DSPARK_MODEL}/config.json" ] && [ -f "${DSPARK_MODEL}/model.safetensors" ] || {
+      echo "[FATAL] DSpark checkpoint missing: ${DSPARK_MODEL}" >&2; exit 1;
+   }
+   export ENABLE_MEGAKERNEL=0 VLLM_USE_V2_MODEL_RUNNER=0 VLLM_ASCEND_ENABLE_FUSED_MC2=0
+   FEAT_ASYNC_SCHED=1
+   FEAT_MULTISTREAM_SHARED_EXPERT=0
+   VLLM_SPEC_CONFIG=$(python3 - "${DSPARK_MODEL}" "${DSPARK_NUM_TOKENS}" <<'PY_DSPARK'
+import json, sys
+n = int(sys.argv[2])
+assert n > 0, "DSPARK_NUM_TOKENS must be positive"
+print(json.dumps(dict(method="dspark", model=sys.argv[1], num_speculative_tokens=n, enforce_eager=False)))
+PY_DSPARK
+   )
+   VLLM_COMPILATION_CONFIG=$(python3 - "${VLLM_MAX_NUM_SEQS}" "${DSPARK_NUM_TOKENS}" <<'PY_DSPARK'
+import json, sys
+batch, n = map(int, sys.argv[1:])
+assert batch > 0 and n > 0
+required = batch * (n + 1)
+cap = ((required + 7) // 8) * 8
+sizes = sorted(set([1, 2, 4, required, *range(8, cap + 1, 8)]))
+print(json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY", max_cudagraph_capture_size=cap, cudagraph_capture_sizes=sizes)))
+PY_DSPARK
+   )
+fi
+
 MTP_ARGS=()
 if [ "${FEAT_MTP:-0}" = "1" ]; then
    MTP_ARGS+=(--mtp-num-layers "${MTP_NUM_LAYERS:-1}")
@@ -380,6 +419,7 @@ else
    OFFLOAD_ARGS=(--no-offload-train --no-offload-rollout)
 fi
 
+VLLM_COMPILATION_CONFIG=${VLLM_COMPILATION_CONFIG:-'{"cudagraph_mode":"FULL_DECODE_ONLY"}'}
 VLLM_ARGS=(
    --rollout-backend vllm
    --qwen-gdn-backend npu
@@ -393,7 +433,7 @@ VLLM_ARGS=(
    --vllm-max-num-seqs "${VLLM_MAX_NUM_SEQS:-96}"
    --vllm-max-model-len "${VLLM_MAX_MODEL_LEN:-131072}"
    --vllm-enable-sleep-mode
-   --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+   --vllm-compilation-config "${VLLM_COMPILATION_CONFIG}"
    --vllm-max-num-batched-tokens "${VLLM_MAX_NUM_BATCHED_TOKENS:-16384}"
    ${OFFLOAD_ARGS[@]+"${OFFLOAD_ARGS[@]}"}
    # renderer 多 worker(前端渲染/tokenize 并行,长 prompt 提速)。注意必须与 mm-processor-cache-gb 0 同开:
@@ -486,6 +526,10 @@ if [ "${FEAT_DP_EXTERNAL_LB:-0}" = "1" ]; then
 fi
 # 多特性各自贡献 additional-config 顶层键 → 合并成单个 JSON(否则重复 flag 后者覆盖前者)
 ADDCFG_PARTS=()
+if [ "${FEAT_DSPARK:-0}" = "1" ]; then
+   [[ "${DSPARK_WINDOW_SIZE}" =~ ^[1-9][0-9]*$ ]] || { echo "[FATAL] Invalid DSPARK_WINDOW_SIZE" >&2; exit 1; }
+   ADDCFG_PARTS+=("\"draft_window_size\":${DSPARK_WINDOW_SIZE}")
+fi
 [ "${FEAT_MULTISTREAM_SHARED_EXPERT:-0}" = "1" ] && ADDCFG_PARTS+=('"multistream_overlap_shared_expert":true')
 [ "${FEAT_STATIC_KERNEL:-0}" = "1" ] && ADDCFG_PARTS+=('"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":true}')
 # FEAT_BALANCE_SCHED=1:跨 DP rank 均衡调度(§20)——每 engine step 后 all_gather 各 rank 运行请求数,

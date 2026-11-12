@@ -215,6 +215,12 @@ class vLLMColocateWorkerExtension:
 
     def __new__(cls, **kwargs):
         _VLLMHijack.hijack()
+        config = kwargs.get("vllm_config")
+        spec = getattr(config, "speculative_config", None)
+        if spec is not None and spec.method == "dspark" and config.model_config.enable_sleep_mode:
+            from vllm_ascend.worker.worker import NPUWorker
+            from vime.backends.vllm_utils.dspark_sleep import install_dspark_sleep_patches
+            install_dspark_sleep_patches(NPUWorker)
         return super().__new__(cls)
 
     # ── Three-phase weight update protocol ────────────────────────────────────
