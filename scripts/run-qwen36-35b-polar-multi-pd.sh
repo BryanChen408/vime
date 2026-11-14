@@ -263,6 +263,10 @@ fi
 # override the layer count or loss scale without reconstructing VIME_EXTRA_ARGS.
 # Frozen DSpark is inference-only; do not enable Megatron MTP training.
 if [ "${FEAT_DSPARK:-0}" = "1" ]; then
+   if [ "${VLLM_USE_V2_MODEL_RUNNER:-0}" != "0" ]; then
+      echo "[FATAL] Frozen DSpark integration requires the existing MRV1 engine; refusing to change the model runner" >&2
+      exit 1
+   fi
    if [ "${FEAT_PD_DISAGG:-0}" = "1" ]; then
       echo "[FATAL] Frozen DSpark sleep integration currently requires FEAT_PD_DISAGG=0" >&2
       exit 1
@@ -271,16 +275,12 @@ if [ "${FEAT_DSPARK:-0}" = "1" ]; then
       echo "[FATAL] Frozen DSpark cannot be combined with FEAT_MTP" >&2
       exit 1
    fi
-   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/step_00001200}
-   DSPARK_NUM_TOKENS=${DSPARK_NUM_TOKENS:-8}
+   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/dspark_head103_step_00000800_ctx512k}
+   DSPARK_NUM_TOKENS=${DSPARK_NUM_TOKENS:-7}
    DSPARK_WINDOW_SIZE=${DSPARK_WINDOW_SIZE:-1024}
-   VLLM_MAX_NUM_SEQS=${VLLM_MAX_NUM_SEQS:-4}
    [ -f "${DSPARK_MODEL}/config.json" ] && [ -f "${DSPARK_MODEL}/model.safetensors" ] || {
       echo "[FATAL] DSpark checkpoint missing: ${DSPARK_MODEL}" >&2; exit 1;
    }
-   export ENABLE_MEGAKERNEL=0 VLLM_USE_V2_MODEL_RUNNER=0 VLLM_ASCEND_ENABLE_FUSED_MC2=0
-   FEAT_ASYNC_SCHED=1
-   FEAT_MULTISTREAM_SHARED_EXPERT=0
    VLLM_SPEC_CONFIG=$(python3 - "${DSPARK_MODEL}" "${DSPARK_NUM_TOKENS}" <<'PY_DSPARK'
 import json, sys
 n = int(sys.argv[2])
@@ -288,16 +288,7 @@ assert n > 0, "DSPARK_NUM_TOKENS must be positive"
 print(json.dumps(dict(method="dspark", model=sys.argv[1], num_speculative_tokens=n, enforce_eager=False)))
 PY_DSPARK
    )
-   VLLM_COMPILATION_CONFIG=$(python3 - "${VLLM_MAX_NUM_SEQS}" "${DSPARK_NUM_TOKENS}" <<'PY_DSPARK'
-import json, sys
-batch, n = map(int, sys.argv[1:])
-assert batch > 0 and n > 0
-required = batch * (n + 1)
-cap = ((required + 7) // 8) * 8
-sizes = sorted(set([1, 2, 4, required, *range(8, cap + 1, 8)]))
-print(json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY", max_cudagraph_capture_size=cap, cudagraph_capture_sizes=sizes)))
-PY_DSPARK
-   )
+
 fi
 
 MTP_ARGS=()
@@ -419,7 +410,6 @@ else
    OFFLOAD_ARGS=(--no-offload-train --no-offload-rollout)
 fi
 
-VLLM_COMPILATION_CONFIG=${VLLM_COMPILATION_CONFIG:-'{"cudagraph_mode":"FULL_DECODE_ONLY"}'}
 VLLM_ARGS=(
    --rollout-backend vllm
    --qwen-gdn-backend npu
@@ -433,7 +423,7 @@ VLLM_ARGS=(
    --vllm-max-num-seqs "${VLLM_MAX_NUM_SEQS:-96}"
    --vllm-max-model-len "${VLLM_MAX_MODEL_LEN:-131072}"
    --vllm-enable-sleep-mode
-   --vllm-compilation-config "${VLLM_COMPILATION_CONFIG}"
+   --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
    --vllm-max-num-batched-tokens "${VLLM_MAX_NUM_BATCHED_TOKENS:-16384}"
    ${OFFLOAD_ARGS[@]+"${OFFLOAD_ARGS[@]}"}
    # renderer 多 worker(前端渲染/tokenize 并行,长 prompt 提速)。注意必须与 mm-processor-cache-gb 0 同开:
@@ -450,6 +440,19 @@ fi
 # non-MTP runs retain the existing vLLM configuration.
 if [ -n "${VLLM_SPEC_CONFIG:-}" ]; then
    VLLM_ARGS+=(--vllm-speculative-config "${VLLM_SPEC_CONFIG}")
+fi
+
+# DSpark capture overrides use vLLM's native argument validation.
+if [ "${FEAT_DSPARK:-0}" = "1" ]; then
+   DSPARK_CUDAGRAPH_CAPTURE_SIZES=${DSPARK_CUDAGRAPH_CAPTURE_SIZES-"8 16 24 32 40 48"}
+   DSPARK_MAX_CUDAGRAPH_CAPTURE_SIZE=${DSPARK_MAX_CUDAGRAPH_CAPTURE_SIZE-48}
+   if [ -n "${DSPARK_CUDAGRAPH_CAPTURE_SIZES:-}" ]; then
+      read -r -a DSPARK_CAPTURE_SIZES <<< "${DSPARK_CUDAGRAPH_CAPTURE_SIZES}"
+      VLLM_ARGS+=(--vllm-cudagraph-capture-sizes "${DSPARK_CAPTURE_SIZES[@]}")
+   fi
+   if [ -n "${DSPARK_MAX_CUDAGRAPH_CAPTURE_SIZE:-}" ]; then
+      VLLM_ARGS+=(--vllm-max-cudagraph-capture-size "${DSPARK_MAX_CUDAGRAPH_CAPTURE_SIZE}")
+   fi
 fi
 
 # ─── rollout 侧 PD 分离(拓扑对齐 run-qwen36-35b-polar-minimal-single-rollout-only-pd.sh)───
@@ -741,7 +744,7 @@ PY
          python3 "${TRAIN_ENTRY}" \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             ${TOPO_ARGS[@]} ${MODEL_ARGS[@]} ${ROLLOUT_ARGS[@]} ${POLAR_ARGS[@]} \
-            ${OPTIMIZER_ARGS[@]} ${GRPO_ARGS[@]} ${MTP_ARGS[@]} ${PERF_ARGS[@]} ${VLLM_ARGS[@]} \
+            ${OPTIMIZER_ARGS[@]} ${GRPO_ARGS[@]} ${MTP_ARGS[@]} ${PERF_ARGS[@]} "${VLLM_ARGS[@]}" \
             ${MISC_ARGS[@]} ${CKPT_ARGS[@]} \
             2>&1 | tee "${LOG_FILE}"
          break
