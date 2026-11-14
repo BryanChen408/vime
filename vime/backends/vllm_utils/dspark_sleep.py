@@ -19,6 +19,10 @@ def _enabled(config):
 
 @contextmanager
 def _pool(allocator, tag):
+    # CaMem C callbacks are borrowed references; reused pools must keep them alive.
+    for name in ("python_malloc_callback", "python_free_callback"):
+        if name not in allocator.__dict__:
+            setattr(allocator, name, getattr(allocator, name))
     old = allocator.current_tag
     if old == tag:
         yield
@@ -37,12 +41,13 @@ def _pool(allocator, tag):
         allocator.current_tag = old
 
 
-def _check_draft_tensors(drafter, target, allocator):
+def _check_draft_tensors(drafter, target, allocator, claim_shared_blocks=False):
     def storage(tensor):
         return tensor.untyped_storage().data_ptr()
     target_storages = {storage(t) for t in list(target.parameters()) + list(target.buffers())
                        if t.numel() and t.device.type not in ("cpu", "meta")}
-    pools = [(ptr, ptr + data.handle[1], data.tag)
+    claimed_bytes = 0
+    pools = [(ptr, ptr + data.handle[1], data)
              for ptr, data in allocator.pointer_to_data.items()]
     for name, tensor in list(drafter.model.named_parameters()) + list(drafter.model.named_buffers()):
         if not tensor.numel() or tensor.device.type == "cpu":
@@ -52,9 +57,70 @@ def _check_draft_tensors(drafter, target, allocator):
         ptr = storage(tensor)
         if ptr in target_storages:
             continue  # Shared target tensors must never be restored from a draft backup.
-        if not any(lo <= ptr < hi and tag in DRAFT_TAGS for lo, hi, tag in pools):
+        data = next((data for lo, hi, data in pools if lo <= ptr < hi), None)
+        if data is not None and data.tag == "weights" and claim_shared_blocks:
+            # NPU small allocations can share a main-weight block across nested pools.
+            # Restore the whole block before the normal main-model weight update.
+            data.tag = WEIGHTS
+            claimed_bytes += data.handle[1]
+        if data is None or data.tag not in DRAFT_TAGS:
             raise RuntimeError(f"DSpark tensor outside CPU-offloaded pools: {name}")
+    return claimed_bytes
 
+
+
+def _clear_draft_graphs(worker):
+    from vllm_ascend.compilation import acl_graph
+    from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
+
+    runner = worker.model_runner
+    drafter = runner.drafter
+    if not getattr(drafter, "use_cuda_graph", False):
+        return []
+    wrapper = drafter._runnable
+    if not isinstance(wrapper, acl_graph.ACLGraphWrapper):
+        raise RuntimeError("DSpark graph wrapper is missing")
+    captured = set(wrapper.concrete_aclgraph_entries)
+    descriptors = []
+    mapped_keys = set()
+    for mode, targets in runner.cudagraph_dispatcher.get_capture_descs():
+        for target in targets:
+            _, mapped = drafter.build_draft_graph_descriptor(mode, target)
+            if mapped in captured:
+                descriptors.append((mode, target))
+                mapped_keys.add(mapped)
+    if captured != mapped_keys:
+        raise RuntimeError("Cannot reconstruct DSpark graph descriptors without touching target graphs")
+    for params in (acl_graph._draft_graph_params, acl_graph._draft_graph_prefill_params):
+        AclGraphSleepWakeupManager.clear_attention_workspaces(params)
+        AclGraphSleepWakeupManager.reset_graph_params(params)
+    wrapper.concrete_aclgraph_entries.clear()
+    wrapper.first_run_finished = False
+    return descriptors
+
+
+def _restore_draft_graphs(worker, descriptors):
+    if not descriptors:
+        return
+    from vllm.compilation import monitor
+    from vllm.config import set_current_vllm_config
+    from vllm_ascend.worker.model_runner_v1 import _torch_cuda_wrapper, graph_capture
+
+    was_enabled = monitor.cudagraph_capturing_enabled
+    monitor.set_cudagraph_capturing_enabled(True)
+    try:
+        with set_current_vllm_config(worker.vllm_config), _torch_cuda_wrapper(), graph_capture(device=worker.device):
+            torch.npu.synchronize()
+            for mode, desc in descriptors:
+                worker.model_runner.drafter.dummy_run(
+                    num_tokens=desc.num_tokens,
+                    num_reqs=desc.num_reqs,
+                    aclgraph_runtime_mode=mode,
+                    batch_descriptor=desc,
+                )
+                torch.npu.synchronize()
+    finally:
+        monitor.set_cudagraph_capturing_enabled(was_enabled)
 
 def install_dspark_sleep_patches(worker_cls):
     from vllm_ascend.device_allocator.camem import CaMemAllocator
@@ -78,8 +144,18 @@ def install_dspark_sleep_patches(worker_cls):
         def wrapped(self, *args, **kwargs):
             if not _enabled(self.vllm_config):
                 return original(self, *args, **kwargs)
-            with _pool(CaMemAllocator.get_instance(), tag):
+            # NPU graph capture clears the cache and cannot run inside use_mem_pool.
+            # Persistent inputs are pooled separately; graph outputs are freed on sleep.
+            if name in ("propose", "dummy_run") and getattr(self, "use_cuda_graph", False):
                 return original(self, *args, **kwargs)
+            allocator = CaMemAllocator.get_instance()
+            with _pool(allocator, tag):
+                result = original(self, *args, **kwargs)
+                if name == "load_model":
+                    target = args[0] if args else kwargs["model"]
+                    claimed = _check_draft_tensors(self, target, allocator, claim_shared_blocks=True)
+                    logger.info("DSpark shared allocation blocks: backing up %d additional bytes", claimed)
+                return result
         setattr(AscendDSparkProposer, name, wrapped)
 
     wrap_method("load_model", WEIGHTS)
@@ -132,11 +208,9 @@ def install_dspark_sleep_patches(worker_cls):
             from vllm_ascend.ascend_config import get_ascend_config
             config = get_ascend_config().rl_config
             native_cleanup = config.enabled and config.sleep_mode_extra_cleanup
-            self._vime_dspark_recapture = self.model_runner.use_aclgraph and not native_cleanup
-            if self._vime_dspark_recapture:
-                # Reuse Ascend's graph cleanup so speculative graph outputs do not
-                # remain device-resident through training. HCCL policy is unchanged.
-                self.sleep_wakeup_manager.acl_graph.sleep()
+            self._vime_dspark_capture_descs = (
+                _clear_draft_graphs(self) if not native_cleanup else []
+            )
         return original_worker_sleep(self, level=level)
     worker_cls.sleep = worker_sleep
 
@@ -147,9 +221,10 @@ def install_dspark_sleep_patches(worker_cls):
             if getattr(self, "_weight_update_active", False):
                 raise RuntimeError("Finish target weight update before restoring DSpark KV/graphs")
         result = original_worker_wake(self, tags=tags)
-        if tags and "kv_cache" in tags and getattr(self, "_vime_dspark_recapture", False):
-            self.sleep_wakeup_manager.acl_graph.wakeup(tags)
-            self._vime_dspark_recapture = False
+        if tags and "kv_cache" in tags:
+            descriptors = getattr(self, "_vime_dspark_capture_descs", [])
+            _restore_draft_graphs(self, descriptors)
+            self._vime_dspark_capture_descs = []
         return result
     worker_cls.wake_up = worker_wake
     worker_cls._vime_dspark_sleep_patched = True

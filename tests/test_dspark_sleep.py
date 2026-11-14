@@ -40,6 +40,8 @@ def env(monkeypatch):
             self.current_tag = "default"
             self.pointer_to_data = {}
             self.allocator_and_pools = {}
+        def python_malloc_callback(self, handle): pass
+        def python_free_callback(self, ptr): pass
         @staticmethod
         def get_instance(): return allocator
         @contextmanager
@@ -98,6 +100,14 @@ def env(monkeypatch):
     config_module = ModuleType("vllm_ascend.ascend_config")
     config_module.get_ascend_config = lambda: SimpleNamespace(rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False))
     monkeypatch.setitem(sys.modules, "vllm_ascend.ascend_config", config_module)
+    def clear_draft_graphs(worker):
+        events.append(("graphs_free", None))
+        return [("FULL", "draft")]
+    def restore_draft_graphs(worker, descriptors):
+        if descriptors:
+            events.append(("graphs_capture", ["kv_cache"]))
+    monkeypatch.setattr(mod, "_clear_draft_graphs", clear_draft_graphs)
+    monkeypatch.setattr(mod, "_restore_draft_graphs", restore_draft_graphs)
     mod.install_dspark_sleep_patches(Worker)
     return SimpleNamespace(allocator=allocator, config=config, Drafter=Drafter, Worker=Worker, events=events)
 
@@ -169,18 +179,27 @@ def test_scope_restored_after_exception(env):
     assert a.current_tag == "default"
 
 
-def test_launcher_draft_config_and_capture_sizes(tmp_path):
+@pytest.mark.parametrize("configured", [False, True])
+def test_launcher_preserves_baseline_engine_settings(tmp_path, configured):
     script = (ROOT / "scripts/run-qwen36-35b-polar-multi-pd.sh").read_text()
     block = script.split('# Frozen DSpark is inference-only;', 1)[1].split('MTP_ARGS=()', 1)[0]
     block = '\n'.join(block.splitlines()[1:])
-    (tmp_path / 'config.json').write_text('{}');(tmp_path / 'model.safetensors').touch()
-    output = subprocess.check_output(['bash', '-ec', block + '\nprintf "%s\n%s\n%s\n" "$VLLM_SPEC_CONFIG" "$VLLM_COMPILATION_CONFIG" "$FEAT_MULTISTREAM_SHARED_EXPERT"'],
-        env={**os.environ, 'FEAT_DSPARK': '1', 'FEAT_MTP': '0', 'DSPARK_MODEL': str(tmp_path),
-             'DSPARK_NUM_TOKENS': '8', 'VLLM_MAX_NUM_SEQS': '4'}, text=True).splitlines()
+    (tmp_path / 'config.json').write_text('{}')
+    (tmp_path / 'model.safetensors').touch()
+    keys = ['FEAT_ASYNC_SCHED', 'FEAT_MULTISTREAM_SHARED_EXPERT', 'VLLM_MAX_NUM_SEQS',
+            'VLLM_COMPILATION_CONFIG', 'ENABLE_MEGAKERNEL', 'VLLM_USE_V2_MODEL_RUNNER',
+            'VLLM_ASCEND_ENABLE_FUSED_MC2']
+    values = ['0', '1', '96', '{"cudagraph_mode":"FULL_DECODE_ONLY"}', '1', '0', '1']
+    env = {k: v for k, v in os.environ.items() if k not in keys}
+    env.update(FEAT_DSPARK='1', FEAT_MTP='0', FEAT_PD_DISAGG='0',
+               DSPARK_MODEL=str(tmp_path), DSPARK_NUM_TOKENS='8')
+    if configured:
+        env.update(zip(keys, values))
+    prints = '\nprintf "%s\n" "$VLLM_SPEC_CONFIG"\n'
+    prints += '\n'.join('printf "%s\n" "${' + k + '-UNSET}"' for k in keys)
+    output = subprocess.check_output(['bash', '-ec', block + prints], env=env, text=True).splitlines()
     assert json.loads(output[0])['model'] == str(tmp_path)
-    graph = json.loads(output[1]);assert graph['max_cudagraph_capture_size'] == 40
-    assert 36 in graph['cudagraph_capture_sizes']
-    assert output[2] == '0'
+    assert output[1:] == (values if configured else ['UNSET'] * len(keys))
 
 
 def test_graph_recapture_happens_only_after_weights_and_kv(env):
@@ -224,3 +243,156 @@ def test_patch_installation_is_idempotent(env):
     before = (env.Worker.sleep, env.Worker.wake_up, env.Drafter.propose)
     mod.install_dspark_sleep_patches(env.Worker)
     assert before == (env.Worker.sleep, env.Worker.wake_up, env.Drafter.propose)
+
+
+def test_reused_pool_keeps_borrowed_c_callbacks_alive(env):
+    import gc
+    import weakref
+    allocator = env.allocator
+    with mod._pool(allocator, mod.WORKSPACE):
+        malloc = weakref.ref(allocator.python_malloc_callback)
+        free = weakref.ref(allocator.python_free_callback)
+    gc.collect()
+    with mod._pool(allocator, mod.WORKSPACE):
+        assert malloc() is allocator.python_malloc_callback
+        assert free() is allocator.python_free_callback
+
+
+def test_graph_execution_does_not_nest_a_memory_pool(env, monkeypatch):
+    drafter = env.Drafter(env.config)
+    drafter.use_cuda_graph = True
+    @contextmanager
+    def forbidden(*args):
+        raise AssertionError("graph capture cannot nest use_mem_pool")
+        yield
+    monkeypatch.setattr(mod, "_pool", forbidden)
+    drafter.propose()
+    drafter.dummy_run()
+
+
+def test_small_draft_tensor_sharing_main_allocation_is_backed_up(env):
+    allocator = env.allocator
+    with allocator.use_memory_pool("weights"):
+        main = allocator.alloc("shared allocation")
+    own = Tensor(main.ptr + 8)
+    target = Model(weight=main)
+    draft = SimpleNamespace(model=Model(shared=main, independent=own))
+    with pytest.raises(RuntimeError, match="outside CPU-offloaded"):
+        mod._check_draft_tensors(draft, target, allocator)
+    claimed = mod._check_draft_tensors(draft, target, allocator, claim_shared_blocks=True)
+    assert claimed == 16
+    assert allocator.pointer_to_data[main.ptr].tag == mod.WEIGHTS
+    assert mod._check_draft_tensors(draft, target, allocator) == 0
+
+
+def test_draft_cleanup_preserves_target_graphs_and_metadata(monkeypatch):
+    calls = []
+    class Wrapper:
+        def __init__(self, key):
+            self.concrete_aclgraph_entries = {key: object()}
+            self.first_run_finished = True
+    target, draft = Wrapper("target"), Wrapper("draft")
+    target_entries = dict(target.concrete_aclgraph_entries)
+    target_params, draft_params, prefill_params = object(), object(), object()
+    graphs = SimpleNamespace(ACLGraphWrapper=Wrapper, _graph_params=target_params,
+                             _draft_graph_params=draft_params, _draft_graph_prefill_params=prefill_params)
+    compilation = ModuleType("vllm_ascend.compilation")
+    compilation.acl_graph = graphs
+    monkeypatch.setitem(sys.modules, "vllm_ascend.compilation", compilation)
+    cleanup = ModuleType("vllm_ascend.device_allocator.sleep_mem_optimized")
+    cleanup.AclGraphSleepWakeupManager = SimpleNamespace(
+        clear_attention_workspaces=lambda p: calls.append(("workspaces", p)),
+        reset_graph_params=lambda p: calls.append(("params", p)))
+    monkeypatch.setitem(sys.modules, cleanup.__name__, cleanup)
+    desc = SimpleNamespace(num_tokens=36, num_reqs=4)
+    drafter = SimpleNamespace(use_cuda_graph=True, _runnable=draft,
+                             build_draft_graph_descriptor=lambda mode, target: (mode, "draft"))
+    runner = SimpleNamespace(drafter=drafter, cudagraph_dispatcher=SimpleNamespace(
+        get_capture_descs=lambda: [("FULL", [desc])]))
+    assert mod._clear_draft_graphs(SimpleNamespace(model_runner=runner)) == [("FULL", desc)]
+    assert draft.concrete_aclgraph_entries == {}
+    assert not draft.first_run_finished
+    assert target.concrete_aclgraph_entries == target_entries
+    assert target.first_run_finished
+    assert calls == [("workspaces", draft_params), ("params", draft_params),
+                     ("workspaces", prefill_params), ("params", prefill_params)]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_restore_only_invokes_drafter_and_restores_capture_guard(monkeypatch, fails):
+    from contextlib import nullcontext
+    calls = []
+    monitor = SimpleNamespace(cudagraph_capturing_enabled=False)
+    monitor.set_cudagraph_capturing_enabled = lambda value: setattr(monitor, "cudagraph_capturing_enabled", value)
+    compilation = ModuleType("vllm.compilation")
+    compilation.monitor = monitor
+    monkeypatch.setitem(sys.modules, "vllm.compilation", compilation)
+    for name, member in [("vllm.config", "set_current_vllm_config"),
+                         ("vllm.distributed.parallel_state", "graph_capture"),
+                         ("vllm_ascend.worker.model_runner_v1", "_torch_cuda_wrapper")]:
+        module = ModuleType(name)
+        setattr(module, member, lambda *a, **kw: nullcontext())
+        if member == "_torch_cuda_wrapper":
+            module.graph_capture = lambda **kw: nullcontext()
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(mod.torch, "npu", SimpleNamespace(synchronize=lambda: None), raising=False)
+    def dummy(**kw):
+        assert monitor.cudagraph_capturing_enabled
+        calls.append(kw)
+        if fails:
+            raise RuntimeError("capture failed")
+    def forbidden():
+        raise AssertionError("must not recapture target model")
+    worker = SimpleNamespace(vllm_config=object(), device="npu:0", model_runner=SimpleNamespace(
+        drafter=SimpleNamespace(dummy_run=dummy), capture_model=forbidden))
+    desc = SimpleNamespace(num_tokens=36, num_reqs=4)
+    if fails:
+        with pytest.raises(RuntimeError, match="capture failed"):
+            mod._restore_draft_graphs(worker, [("FULL", desc)])
+    else:
+        mod._restore_draft_graphs(worker, [("FULL", desc)])
+    assert len(calls) == 1
+    assert not monitor.cudagraph_capturing_enabled
+
+
+def test_launcher_rejects_v2_without_silently_switching_runner():
+    script = (ROOT / "scripts/run-qwen36-35b-polar-multi-pd.sh").read_text()
+    block = script.split('# Frozen DSpark is inference-only;', 1)[1].split('MTP_ARGS=()', 1)[0]
+    block = '\n'.join(block.splitlines()[1:])
+    result = subprocess.run(['bash', '-ec', block], capture_output=True, text=True,
+                            env={**os.environ, 'FEAT_DSPARK': '1', 'VLLM_USE_V2_MODEL_RUNNER': '1'})
+    assert result.returncode == 1
+    assert 'refusing to change the model runner' in result.stderr
+
+
+@pytest.mark.parametrize("spec_enabled", [False, True])
+def test_final_train_argv_preserves_json_and_spaces(tmp_path, spec_enabled):
+    script = (ROOT / "scripts/run-qwen36-35b-polar-multi-pd.sh").read_text()
+    command = script.split('         python3 "${TRAIN_ENTRY}"', 1)[1].split('2>&1 | tee', 1)[0]
+    command = 'python3 "${TRAIN_ENTRY}"' + command
+    command = command.rstrip().removesuffix('\\').rstrip()
+    config = {"method": "dspark", "model": str(tmp_path / "draft weights [v1]"),
+              "num_speculative_tokens": 8, "enforce_eager": False}
+    setup = """
+set -e
+TRAIN_ENTRY=train.py
+EXTRA_ARGS=() TOPO_ARGS=() MODEL_ARGS=() ROLLOUT_ARGS=() POLAR_ARGS=()
+OPTIMIZER_ARGS=() GRPO_ARGS=() MTP_ARGS=() PERF_ARGS=() MISC_ARGS=() CKPT_ARGS=()
+VLLM_ARGS=(--vllm-compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+           --vllm-additional-config '{"multistream_overlap_shared_expert": true}')
+if [ "$SPEC_ENABLED" = 1 ]; then
+    VLLM_ARGS+=(--vllm-speculative-config "$SPEC_CONFIG")
+fi
+python3() { printf '%s\\0' "$@"; }
+"""
+    raw = subprocess.check_output(['bash', '-ec', setup + command], env={
+        **os.environ, 'SPEC_ENABLED': str(int(spec_enabled)), 'SPEC_CONFIG': json.dumps(config)})
+    argv = raw.decode().rstrip('\0').split('\0')
+    assert argv[0] == 'train.py'
+    assert json.loads(argv[argv.index('--vllm-compilation-config') + 1]) == {"cudagraph_mode": "FULL_DECODE_ONLY"}
+    assert json.loads(argv[argv.index('--vllm-additional-config') + 1]) == {"multistream_overlap_shared_expert": True}
+    if spec_enabled:
+        assert len(argv) == 7
+        assert json.loads(argv[argv.index('--vllm-speculative-config') + 1]) == config
+    else:
+        assert len(argv) == 5
