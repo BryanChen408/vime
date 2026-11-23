@@ -87,6 +87,8 @@ def env(monkeypatch):
         set_inputs_first_pass = propose
         set_per_group_attn_metadata = propose
     class Worker:
+        def prepare_kv_cache_for_sleep(self):
+            events.append(("kv_dma_drained", None))
         def sleep(self, level=1): allocator.sleep(offload_tags=("weights",) if level == 1 else ())
         def wake_up(self, tags=None): return allocator.wake_up(tags=tags)
     for name, attr, value in [
@@ -159,6 +161,24 @@ def test_repeated_sleep_does_not_read_unmapped_buffers(env):
     assert len([e for e in env.events if e[0] == "sleep"]) == 1
 
 
+def test_offload_drains_before_draft_graphs_and_weights_are_released(env):
+    worker, *_ = build(env)
+    worker.sleep(level=2)
+    names = [name for name, _ in env.events]
+    assert names.index("kv_dma_drained") < names.index("graphs_free") < names.index("sleep")
+
+
+def test_failed_offload_drain_keeps_draft_graphs_and_pools_alive(env):
+    worker, *_ = build(env)
+    def fail():
+        raise RuntimeError("KV DMA failed")
+    worker.prepare_kv_cache_for_sleep = fail
+    with pytest.raises(RuntimeError, match="KV DMA failed"):
+        worker.sleep(level=2)
+    assert all(data.mapped for data in env.allocator.pointer_to_data.values())
+    assert not any(name in ("graphs_free", "sleep") for name, _ in env.events)
+
+
 def test_unknown_draft_storage_fails_before_sleep(env):
     worker, draft, *_ = build(env);draft.model.tensors["bad"] = Tensor(999999)
     with pytest.raises(RuntimeError, match="outside CPU-offloaded"): worker.sleep(level=2)
@@ -182,7 +202,7 @@ def test_scope_restored_after_exception(env):
 @pytest.mark.parametrize("configured", [False, True])
 def test_launcher_preserves_baseline_engine_settings(tmp_path, configured):
     script = (ROOT / "scripts/run-qwen36-35b-polar-multi-pd.sh").read_text()
-    block = script.split('# Frozen DSpark is inference-only;', 1)[1].split('MTP_ARGS=()', 1)[0]
+    block = script.split('# Frozen DSpark is inference-only;', 1)[1].split('# 权重更新时', 1)[0]
     block = '\n'.join(block.splitlines()[1:])
     (tmp_path / 'config.json').write_text('{}')
     (tmp_path / 'model.safetensors').touch()
@@ -212,7 +232,7 @@ def test_graph_recapture_happens_only_after_weights_and_kv(env):
         worker.wake_up(tags=["kv_cache"])
     worker._weight_update_active = False
     worker.wake_up(tags=["kv_cache"])
-    assert [e[0] for e in env.events] == ["graphs_free", "sleep", "wake", "wake", "graphs_capture"]
+    assert [e[0] for e in env.events] == ["kv_dma_drained", "graphs_free", "sleep", "wake", "wake", "graphs_capture"]
 
 
 def test_shared_storage_view_is_not_backed_up_as_frozen_draft(env):
@@ -225,7 +245,7 @@ def test_shared_storage_view_is_not_backed_up_as_frozen_draft(env):
 
 @pytest.mark.parametrize("other_pool", [False, True])
 def test_original_worker_load_guard_allows_only_draft_workspace(env, other_pool):
-    source = Path("/workspace/vllm-ascend/vllm_ascend/worker/worker.py").read_text()
+    source = (ROOT.parent / "vllm-ascend/vllm_ascend/worker/worker.py").read_text()
     tree = ast.parse(source)
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "load_model")
     fn.body = fn.body[:1]

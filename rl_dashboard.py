@@ -721,6 +721,70 @@ def local_vllm_metrics():
         return {"ok": False, "err": type(e).__name__}
 
 
+PREEMPTIONS = {"engines": [], "updated_at": 0, "error": "等待采集"}
+ENGINE_METRIC_RE = re.compile(r"^vllm:([a-z_]+)(?:\{[^\n]*\})?\s+([\d.eE+-]+)\s*$", re.M)
+
+
+def _preemption_snapshot():
+    """Discover the active router from the training process and poll its engines."""
+    import urllib.request
+    pids = subprocess.run(["pgrep", "-f", TRAIN_PROCESS_PATTERN], capture_output=True, text=True, timeout=2).stdout.split()
+    router = None
+    for pid in pids:
+        try:
+            args = open(f"/proc/{pid}/cmdline", "rb").read().decode().split("\0")
+            router = (args[args.index("--vllm-router-ip") + 1], args[args.index("--vllm-router-port") + 1])
+            break
+        except (OSError, ValueError, IndexError):
+            continue
+    if router is None:
+        raise RuntimeError("未发现运行中的推理路由")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"http://{router[0]}:{router[1]}/vime/lb_state", timeout=2) as response:
+        servers = json.load(response)["servers"]
+    rows = []
+    for server in servers:
+        host, port = server["host"], int(server["port"])
+        row = {"host": host, "port": port, "count": None, "alive": False}
+        try:
+            with opener.open(f"http://{host}:{port}/metrics", timeout=1) as response:
+                metrics = {name: float(value) for name, value in ENGINE_METRIC_RE.findall(response.read().decode())}
+            count = metrics.get("num_preemptions_total")
+            queries = metrics.get("prefix_cache_queries_total")
+            hits = metrics.get("prefix_cache_hits_total")
+            row.update(alive=True, count=int(count) if count is not None else None,
+                       running=metrics.get("num_requests_running"), waiting=metrics.get("num_requests_waiting"),
+                       kv_usage=metrics.get("kv_cache_usage_perc"),
+                       prefix_hit=hits / queries if hits is not None and queries else None,
+                       generation_total=metrics.get("generation_tokens_total"), sampled_at=time.time())
+        except (OSError, ValueError):
+            pass
+        rows.append(row)
+    return rows
+
+
+def _poll_preemptions():
+    while True:
+        try:
+            rows = _preemption_snapshot()
+            previous = {(r["host"], r["port"]): r for r in PREEMPTIONS["engines"]}
+            for row in rows:
+                old = previous.get((row["host"], row["port"]), {})
+                current, prior = row.get("generation_total"), old.get("generation_total")
+                elapsed = row.get("sampled_at", 0) - old.get("sampled_at", 0)
+                row["throughput"] = (current - prior) / elapsed if current is not None and prior is not None and current >= prior and elapsed > 0 else None
+            PREEMPTIONS.update(engines=rows, updated_at=time.time(), error=None)
+        except Exception as exc:
+            PREEMPTIONS["error"] = str(exc)
+        time.sleep(15)
+
+
+def preemption_metrics():
+    snapshot = dict(PREEMPTIONS)
+    snapshot["age"] = round(time.time() - snapshot["updated_at"]) if snapshot["updated_at"] else None
+    return snapshot
+
+
 def host_mem():
     try:
         info = {}
@@ -1302,6 +1366,7 @@ def build_metrics():
         "peer": peer_metrics(),
         "local_vllm": local_vllm_metrics(),
         "vllm_log": vllm_log_block(),
+        "preemptions": preemption_metrics(),
         "host": host_mem(),
         "sglang": STATE.get("sglang", {}),
         "operators": operator_status(),
@@ -1551,10 +1616,10 @@ canvas{width:100%;height:248px;display:block;border-radius:8px}
 .resource-wide{grid-column:1/-1}
 .cachelegend{font-size:11px;color:var(--muted);margin:-3px 0 10px}
 .nodegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(390px,1fr));gap:12px}
-.nodepanel{min-width:0;border:.5px solid var(--line);border-radius:11px;padding:10px 12px;background:color-mix(in srgb,var(--panel) 92%,var(--bg))}
+.nodepanel{min-width:0;overflow-x:auto;border:.5px solid var(--line);border-radius:11px;padding:10px 12px;background:color-mix(in srgb,var(--panel) 92%,var(--bg))}
 .nodehead{display:flex;justify-content:space-between;align-items:center;gap:10px;padding-bottom:6px;margin-bottom:6px;border-bottom:.5px solid var(--line);font-size:12px}
 .enghead{font-size:11px;color:var(--muted);font-weight:600;margin:9px 0 4px;padding-top:6px;border-top:.5px solid var(--line)}
-.engine-row{gap:10px;padding:2px 0;border-bottom:.5px dashed color-mix(in srgb,var(--line) 70%,transparent)}
+.engine-row{gap:10px;padding:2px 0;min-width:max-content;white-space:nowrap;border-bottom:.5px dashed color-mix(in srgb,var(--line) 70%,transparent)}
 .engine-row:last-child{border-bottom:0}.engine-row>span:last-child{text-align:right}
 table{width:100%;border-collapse:collapse;font-size:12px}td{padding:2px 4px}
 .tag{display:inline-block;padding:2px 10px;border-radius:980px;font-size:11px;font-weight:600;letter-spacing:-.003em}
@@ -1613,7 +1678,7 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
   <div class=grid>
     <div class=card><h2>🖥️ NPU load (AICore% / HBM%)</h2><div id=npu_cluster class=nodegrid></div></div>
     <div class=card><h2>⚡ 推理引擎负载 · 按机器 IP 分组</h2>
-      <div class=cachelegend>每个推理引擎同时显示：KV=当前缓存块占用率；Prefix命中=KV cache 前缀复用率。本机=monitor 口径(带端口)；远端=训练日志口径(按 pid，~10s/条，训练窗口 sleep 时定格)。</div>
+      <div class=cachelegend>KV=当前缓存块占用率；Prefix命中=KV cache 前缀复用率；抢占=引擎启动以来累计次数，重启后重新计数。— 表示暂时无法读取。</div>
       <div id=engine_cluster class=nodegrid></div>
     </div>
     <div class=card><h2>🧠 Host CPU memory · 训练阶段</h2><div id=host></div>
@@ -1774,11 +1839,13 @@ async function tick(){
    return `<div class=row><b>NPU ${n.id}</b><span class=muted>AICore ${ap}% · HBM ${hp.toFixed(0)}% (${(n.hbm_used/1024).toFixed(1)}/${(n.hbm_total/1024).toFixed(0)}GB) · ${n.temp}°C</span></div>
    <div class=bar title="HBM 显存占比 ${hp.toFixed(0)}%"><span style="width:${hp}%;background:${barColor(hp)}"></span></div>`;}).join('')||'<div class=muted>NPU 指标暂无数据</div>';
  const cachePct=v=>v==null?'—':(v*100).toFixed(1)+'%';
+ const pp=m.preemptions||{}, preemptions=new Map((pp.engines||[]).map(e=>[`${e.host}:${e.port}`,e.count]));
  const renderEngines=(engines,source)=>(engines||[]).map(e=>{
    const port=e.port??((e.key||'').split(':').pop()||'—');
    const wait=e.waiting||0, alive=e.alive!==false;
-   const perf=source==='local'?`${fmt(e.throughput,1)} tok/s`:`TTFT ${(e.ttft||{}).mean??'—'}s · TPOT ${(e.tpot||{}).mean??'—'}s`;
-   return `<div class="row engine-row"><span><span class="dot ${alive?'on':'off'}"></span><b>eng :${port}</b></span><span class=muted>${perf} · KV <b>${cachePct(e.kv_usage)}</b> · Prefix命中 <b>${cachePct(e.prefix_hit)}</b> · 运行/排队 ${e.running||0}/${wait}</span></div>`;
+   const perf=source==='peer'?`TTFT ${(e.ttft||{}).mean??'—'}s · TPOT ${(e.tpot||{}).mean??'—'}s`:`${fmt(e.throughput,1)} tok/s`;
+   const key=e.key||`${e.host}:${port}`, count=pp.age!=null&&pp.age<=45?preemptions.get(key):null;
+   return `<div class="row engine-row"><span><span class="dot ${alive?'on':'off'}"></span><b>eng :${port}</b></span><span class=muted>${perf} · KV <b>${cachePct(e.kv_usage)}</b> · Prefix命中 <b>${cachePct(e.prefix_hit)}</b> · 运行/排队 ${e.running??'—'}/${e.waiting??'—'} · 抢占 <b>${count??'—'}</b> 次</span></div>`;
  }).join('')||'<div class=muted>尚未发现推理引擎</div>';
  const statusAge=s=>(s&&s.stale)?` · <span style="color:#ff9f0a">NPU数据 ${s.age??'—'}s 前</span>`:'';
  const lv=m.local_vllm||{},ld=lv.data||{},lc=ld.combined||{},lns=m.npu_status||{};
@@ -1797,18 +1864,15 @@ async function tick(){
    :`引擎聚合器离线(${lv.err||'未配置'})`;
  const lip=String((((ld.engines||[])[0]||{}).key)||'').split(':')[0]||'本机';
  engPanels.push(`<div class=nodepanel><div class=nodehead><b>${lip} · 本机(monitor)</b><span class=muted>${localEngMeta}</span></div>${renderEngines(ld.engines,'local')}</div>`);
- // 日志口径的远端引擎负载:训练日志里带 ip= 的 VLLMEngine 统计行(~10s/条,
- // Ray 去重可能再滞后一档)。共卡引擎在训练窗口 sleep → 数据定格,用年龄标色。
- Object.entries(m.vllm_log||{}).forEach(([ip,g])=>{
-   const es=(g&&g.engines)||[],a=(g&&g.agg)||{};
-   const rows=es.map(e=>{
-     // vLLM 10s/条 + Ray 相同行去重(实测可滞后 ~140s),阈值放宽到 180s;
-     // 超过才视为真定格(训练窗口 sleep / 引擎异常)。
-     const fresh=e.age!=null&&e.age<=180;
-     return `<div class="row engine-row" title="prompt ${fmt(e.prompt_tps,1)} tok/s · 日志时间戳 ${Math.round(e.age||0)}s 前(相同行被 Ray 去重时会滞后)"><span><span class="dot ${fresh?'on':'off'}"></span><b>eng pid ${e.pid}</b></span><span class=muted>${fmt(e.gen_tps,1)} tok/s · KV <b>${cachePct(e.kv)}</b> · Prefix命中 <b>${cachePct(e.hit)}</b> · 运行/排队 ${e.running||0}/${e.waiting||0}</span></div>`;
-   }).join('')||'<div class=muted>日志中暂无该节点的引擎统计行</div>';
-   const meta=`${es.length} engines · Σ ${fmt(a.gen_tps,1)} tok/s · 运行/排队 ${a.running||0}/${a.waiting||0} · 均值 KV ${cachePct(a.kv)}`;
-   engPanels.push(`<div class=nodepanel><div class=nodehead><b>${ip} · 远端(日志)</b><span class=muted>${meta}</span></div>${rows}</div>`);
+ const remoteGroups={};
+ (pp.engines||[]).filter(e=>e.host!==lip).forEach(e=>(remoteGroups[e.host]??=[]).push(e));
+ Object.entries(remoteGroups).forEach(([ip,es])=>{
+   const meta=`${es.filter(e=>e.alive).length}/${es.length} engines · 数据 ${pp.age??'—'}s 前${pp.error?' · 更新失败':''}`;
+   engPanels.push(`<div class=nodepanel><div class=nodehead><b>${ip} · 远端(metrics)</b><span class=muted>${meta}</span></div>${renderEngines(es,'remote')}</div>`);
+ });
+ if(!Object.keys(remoteGroups).length)Object.entries(m.vllm_log||{}).forEach(([ip,g])=>{
+   const rows=(g.engines||[]).map(e=>`<div class="row engine-row"><span><b>eng pid ${e.pid}</b></span><span class=muted>${fmt(e.gen_tps,1)} tok/s · KV <b>${cachePct(e.kv)}</b> · Prefix命中 <b>${cachePct(e.hit)}</b> · 运行/排队 ${e.running??'—'}/${e.waiting??'—'} · 抢占 <b>—</b> 次</span></div>`).join('');
+   engPanels.push(`<div class=nodepanel><div class=nodehead><b>${ip} · 远端(日志)</b><span class=muted>指标不可用</span></div>${rows}</div>`);
  });
  // peer exporter 在线时,其引擎作为追加组(exporter 口径,带 TTFT/TPOT)
  if(pr.ok&&(((pr.data||{}).engines)||[]).length){
@@ -2022,6 +2086,7 @@ def main():
     print(f"[rl_dashboard] latest  : {latest_log()}")
     print(f"[rl_dashboard] polar   : {latest_polar_run()}")
     print(f"[rl_dashboard] serving : http://0.0.0.0:{PORT}/  (Ctrl-C to stop)")
+    threading.Thread(target=_poll_preemptions, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 

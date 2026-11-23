@@ -33,7 +33,14 @@ CANN_LIB_DIR="${CANN_ROOT}/lib64"
 CANN_PYTHON_SITE_PACKAGES="${CANN_ROOT}/python/site-packages"
 CANN_TBE_DIR="${CANN_ROOT}/opp/built-in/op_impl/ai_core/tbe"
 source "${CANN_ROOT}/set_env.sh"
-source /usr/local/Ascend/nnal/atb/set_env.sh
+if [ -n "${VIME_ATB_CXX_ABI:-}" ]; then
+   case "${VIME_ATB_CXX_ABI}" in
+      0|1) source /usr/local/Ascend/nnal/atb/set_env.sh "--cxx_abi=${VIME_ATB_CXX_ABI}" ;;
+      *) echo "[FATAL] VIME_ATB_CXX_ABI must be 0 or 1" >&2; exit 1 ;;
+   esac
+else
+   source /usr/local/Ascend/nnal/atb/set_env.sh
+fi
 export ASCEND_OPP_PATH="${CANN_ROOT}/opp"
 export ASCEND_HOME_PATH="${CANN_ROOT}"
 export ASCEND_TOOLKIT_HOME="${CANN_ROOT}"
@@ -203,8 +210,8 @@ CKPT_ARGS=(
    --hf-checkpoint ${HF_CKPT:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020-bf16}
    --ref-load ${REF_LOAD:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020_torch_dist}
    --save ${SAVE:-/workspace/Qwen3.6-35B-A3B_vime_polar}/
-   --save-hf "${SAVE_HF:-/workspace/Qwen3.6-35B-A3B_vime_polar/rollout_{rollout_id}}"
-   --save-interval 105
+   --save-hf "${SAVE_HF:-/workspace/Qwen3.6-35B-A3B_vime_polar/new_rollout_{rollout_id}}"
+   --save-interval 5
    --no-save-optim
    --megatron-to-hf-mode raw
    # FEAT_OPT2=1 → --optimization-level 2(对齐 slime 默认,激活 MindSpeed level-2 fusion,含 moe-permute
@@ -258,9 +265,6 @@ if [ -n "${TRAIN_ONLY_DUMP:-}" ]; then
    ROLLOUT_ARGS+=(--load-debug-rollout-data "${TRAIN_ONLY_DUMP}")
 fi
 
-# Online MTP is opt-in so this shared launcher keeps its non-MTP baseline.
-# The sync MTP entrypoint sets FEAT_MTP=1 and FEAT_MTP_TRAIN=1; callers can
-# override the layer count or loss scale without reconstructing VIME_EXTRA_ARGS.
 # Frozen DSpark is inference-only; do not enable Megatron MTP training.
 if [ "${FEAT_DSPARK:-0}" = "1" ]; then
    if [ "${VLLM_USE_V2_MODEL_RUNNER:-0}" != "0" ]; then
@@ -275,7 +279,7 @@ if [ "${FEAT_DSPARK:-0}" = "1" ]; then
       echo "[FATAL] Frozen DSpark cannot be combined with FEAT_MTP" >&2
       exit 1
    fi
-   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/dspark_head103_step_00000800_ctx512k}
+   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/checkpoint_sweep_ctx512k_20261118/models/epoch1_end}
    DSPARK_NUM_TOKENS=${DSPARK_NUM_TOKENS:-7}
    DSPARK_WINDOW_SIZE=${DSPARK_WINDOW_SIZE:-1024}
    [ -f "${DSPARK_MODEL}/config.json" ] && [ -f "${DSPARK_MODEL}/model.safetensors" ] || {
@@ -289,17 +293,6 @@ print(json.dumps(dict(method="dspark", model=sys.argv[1], num_speculative_tokens
 PY_DSPARK
    )
 
-fi
-
-MTP_ARGS=()
-if [ "${FEAT_MTP:-0}" = "1" ]; then
-   MTP_ARGS+=(--mtp-num-layers "${MTP_NUM_LAYERS:-1}")
-   if [ "${FEAT_MTP_TRAIN:-1}" = "1" ]; then
-      MTP_ARGS+=(
-         --enable-mtp-training
-         --mtp-loss-scaling-factor "${MTP_LOSS_SCALING_FACTOR:-0.2}"
-      )
-   fi
 fi
 
 # 权重更新时是否等 polar 的 in-flight session 排空。
@@ -436,8 +429,33 @@ if [ "${FEAT_LANGUAGE_MODEL_ONLY:-0}" = "1" ]; then
    VLLM_ARGS+=(--vllm-language-model-only)
 fi
 
+# 非 PD 模式的 CPU KV offload；可改默认值，也可通过环境变量覆盖。
+KV_OFFLOAD_ENABLE=${KV_OFFLOAD_ENABLE:-1}  # 1 开启，0 关闭
+KV_CPU_GIB=${KV_CPU_GIB:-48}             # 每引擎 GiB；TP2 时每 rank 分一半
+if [ "${FEAT_PD_DISAGG:-0}" != "1" ]; then
+   case "${KV_OFFLOAD_ENABLE}" in
+      0) VLLM_KV_TRANSFER_CONFIG="" ;;
+      1)
+         if ! [[ "${KV_CPU_GIB}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "[FATAL] KV_CPU_GIB must be a positive integer in GiB" >&2
+            exit 1
+         fi
+         KV_CPU_BYTES=$((KV_CPU_GIB * 1024 * 1024 * 1024))
+         if [ "${KV_CPU_BYTES}" -le 0 ] || [ "$((KV_CPU_BYTES / 1024 / 1024 / 1024))" != "${KV_CPU_GIB}" ]; then
+            echo "[FATAL] KV_CPU_GIB exceeds the supported byte range" >&2
+            exit 1
+         fi
+         VLLM_KV_TRANSFER_CONFIG="{\"kv_connector\":\"SimpleCPUOffloadConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"cpu_bytes_to_use\":${KV_CPU_BYTES},\"lazy_offload\":true}}"
+         ;;
+      *) echo "[FATAL] KV_OFFLOAD_ENABLE must be 0 or 1" >&2; exit 1 ;;
+   esac
+fi
+if [ -n "${VLLM_KV_TRANSFER_CONFIG:-}" ]; then
+   VLLM_ARGS+=(--vllm-kv-transfer-config "${VLLM_KV_TRANSFER_CONFIG}")
+fi
+
 # Pass speculative decoding as a single JSON argument. Keep this opt-in so
-# non-MTP runs retain the existing vLLM configuration.
+# runs without speculation retain the existing vLLM configuration.
 if [ -n "${VLLM_SPEC_CONFIG:-}" ]; then
    VLLM_ARGS+=(--vllm-speculative-config "${VLLM_SPEC_CONFIG}")
 fi
@@ -462,7 +480,6 @@ if [ "${FEAT_PD_DISAGG:-1}" = "1" ]; then
    VLLM_ARGS+=(
       --vllm-config "${VLLM_PD_CONFIG}"
       --disaggregation-backend "${PD_BACKEND:-mooncake}"
-      # --vllm-speculative-config "${VLLM_SPEC_CONFIG:-{\"method\":\"mtp\",\"num_speculative_tokens\":1}}"
    )
    FEAT_ROLLOUT_EP=${FEAT_ROLLOUT_EP:-1}       # PD 参考脚本开着 EP(经下面的 EP 闸门统一加 flag)
    FEAT_PREFIX_CACHE=${FEAT_PREFIX_CACHE:-1}   # 同参考脚本;yaml 里 P/D 两组也各自置 true
@@ -744,7 +761,7 @@ PY
          python3 "${TRAIN_ENTRY}" \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             ${TOPO_ARGS[@]} ${MODEL_ARGS[@]} ${ROLLOUT_ARGS[@]} ${POLAR_ARGS[@]} \
-            ${OPTIMIZER_ARGS[@]} ${GRPO_ARGS[@]} ${MTP_ARGS[@]} ${PERF_ARGS[@]} "${VLLM_ARGS[@]}" \
+            ${OPTIMIZER_ARGS[@]} ${GRPO_ARGS[@]} ${PERF_ARGS[@]} "${VLLM_ARGS[@]}" \
             ${MISC_ARGS[@]} ${CKPT_ARGS[@]} \
             2>&1 | tee "${LOG_FILE}"
          break

@@ -31,6 +31,7 @@ from vime.utils.common import is_npu
 logger = logging.getLogger(__name__)
 
 _MEMORY_CONTROL_TIMEOUT_SECONDS = 120
+_CACHE_RESET_POLL_INTERVAL_SECONDS = 0.1
 
 
 def _uses_vllm028_weight_api() -> bool:
@@ -1009,15 +1010,26 @@ class VLLMEngine(RayActor):
         return response
 
     def flush_cache(self):
-        """Clear prefix cache via ``POST /reset_prefix_cache``."""
+        """Clear local and offloaded KV before releasing or changing weights."""
         if self.node_rank != 0:
             return
-        params = {"reset_running_requests": False}
-        requests.post(
-            f"{self._http_base()}/reset_prefix_cache",
-            params=params,
-            timeout=_MEMORY_CONTROL_TIMEOUT_SECONDS,
-        ).raise_for_status()
+        params = {"reset_running_requests": False, "reset_external": True}
+        deadline = time.monotonic() + _MEMORY_CONTROL_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("KV cache reset did not drain; refusing to change model memory")
+            response = requests.post(
+                f"{self._http_base()}/reset_prefix_cache", params=params, timeout=remaining,
+            )
+            result = _response_json(response)
+            if result.get("success") is True:
+                return
+            if result.get("success") is not False:
+                if not _uses_vllm028_weight_api() and result.get("ok") is True:
+                    return
+                raise RuntimeError(f"vLLM did not confirm KV cache reset: {result!r}")
+            time.sleep(min(_CACHE_RESET_POLL_INTERVAL_SECONDS, max(0, deadline - time.monotonic())))
 
     def get_url(self):
         """Worker HTTP base URL, or ``None`` when ``node_rank != 0``."""
@@ -1111,7 +1123,7 @@ class VLLMEngine(RayActor):
         response = requests.post(
             f"{self._http_base()}/wake_up",
             params=wake_params,
-            timeout=30,
+            timeout=_MEMORY_CONTROL_TIMEOUT_SECONDS,
         )
         return _response_json(response)
 
@@ -1137,6 +1149,8 @@ class VLLMEngine(RayActor):
 
     def start_weight_update(self, is_checkpoint_format: bool = False) -> dict:
         """``POST /start_weight_update`` — signals vLLM to enter IPC weight-update mode."""
+        if getattr(self.args, "vllm_kv_transfer_config", None) is not None:
+            self.flush_cache()
         # [WSYNC-DBG 2026-07-14] 定位 2-engine "already active":打印本引擎身份 + 实际要 POST 的 http_base。
         #   两条日志 http_base 相同但 rank 不同 → B 的 base 指到了 A 的端口(2-DP 端口分配 bug);
         #   rank/base 两次完全相同 → _begin 列表里有重复句柄。ray 前缀里的 (VLLMEngine pid=) 即哪个引擎。

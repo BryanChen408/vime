@@ -201,6 +201,7 @@ def install_dspark_sleep_patches(worker_cls):
             allocator = CaMemAllocator.get_instance()
             if getattr(allocator, "_vime_dspark_sleeping", False):
                 return  # Do not read target buffers from already-unmapped storage.
+            self.prepare_kv_cache_for_sleep()
             drafter = self.model_runner.drafter
             if not isinstance(drafter, AscendDSparkProposer):
                 raise RuntimeError("Frozen DSpark sleep supports AscendDSparkProposer only")

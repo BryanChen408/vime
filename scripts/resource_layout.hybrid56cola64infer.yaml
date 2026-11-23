@@ -14,9 +14,12 @@
 roles:
   actor:
     - {node: 80.48.5.56, devices: "0-15"}
+    - {node: 80.48.7.57, devices: "0-15"}
   rollout:
     - {node: 80.48.5.56, devices: "0-7", share: actor}     # 4 台共卡引擎(HCCS 域 A)
     - {node: 80.48.5.56, devices: "8-15", share: actor}    # 4 台共卡引擎(HCCS 域 B)
+    - {node: 80.48.7.57, devices: "0-7", share: actor}
+    - {node: 80.48.7.57, devices: "8-15", share: actor}
   polar_reserved:
     - {node: 80.48.5.64, devices: "0-15"}
 rollout:

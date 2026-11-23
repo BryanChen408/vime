@@ -13,7 +13,7 @@ from vime.backends.vllm_utils import vllm_engine as mod
 
 
 @pytest.fixture(autouse=True)
-def _seed_vllm_cli_action_table_cache():
+def _seed_vllm_cli_action_table_cache(monkeypatch):
     """Skip the device-probing rebuild of the vLLM CLI action table on CPU.
 
     ``get_vllm_cli_action_table()`` builds its table via ``AsyncEngineArgs.add_cli_args``,
@@ -24,6 +24,8 @@ def _seed_vllm_cli_action_table_cache():
     rebuild is skipped, and restore the original on teardown so we never leak across modules.
     """
     import vime.backends.vllm_utils.arguments as _args
+
+    monkeypatch.setattr(mod, "is_npu", lambda: False)
 
     saved = _args._VLLM_CLI_ACTION_TABLE_CACHE
     _args._VLLM_CLI_ACTION_TABLE_CACHE = {}
@@ -53,6 +55,54 @@ class _MockResponse:
         if self._json_data is None:
             raise ValueError("no json")
         return self._json_data
+
+
+def test_flush_cache_waits_for_external_cache_confirmation(vllm_engine, monkeypatch):
+    responses = iter(({"success": False}, {"success": True}))
+    calls = []
+    def post(url, *, params, timeout):
+        calls.append(params)
+        return _MockResponse(json_data=next(responses))
+    monkeypatch.setattr(mod.requests, "post", post)
+    monkeypatch.setattr(mod.time, "sleep", lambda _: None)
+    vllm_engine.flush_cache()
+    assert calls == [{"reset_running_requests": False, "reset_external": True}] * 2
+
+
+def test_incomplete_cache_reset_prevents_sleep(vllm_engine, monkeypatch):
+    from itertools import count
+    ticks = count(0, 60)
+    urls = []
+    def post(url, **kwargs):
+        urls.append(url)
+        return _MockResponse(json_data={"success": False})
+    monkeypatch.setattr(mod.requests, "post", post)
+    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(mod.time, "sleep", lambda _: None)
+    with pytest.raises(TimeoutError, match="KV cache reset"):
+        vllm_engine.release_memory_occupation(level=2)
+    assert urls and all(url.endswith("/reset_prefix_cache") for url in urls)
+
+
+def test_unconfirmed_reset_blocks_offloaded_weight_update(vllm_engine, monkeypatch):
+    vllm_engine.args.vllm_kv_transfer_config = {"kv_connector": "SimpleCPUOffloadConnector"}
+    calls = []
+    monkeypatch.setattr(mod, "_uses_vllm028_weight_api", lambda: True)
+    monkeypatch.setattr(mod.requests, "post", lambda *a, **kw: _MockResponse(json_data={"ok": True}))
+    monkeypatch.setattr(vllm_engine, "_make_request", lambda *a, **kw: calls.append(a))
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        vllm_engine.start_weight_update()
+    assert not calls
+
+
+def test_offloaded_weight_update_clears_cache_before_loading(vllm_engine, monkeypatch):
+    vllm_engine.args.vllm_kv_transfer_config = {"kv_connector": "SimpleCPUOffloadConnector"}
+    calls = []
+    monkeypatch.setattr(mod, "_uses_vllm028_weight_api", lambda: True)
+    monkeypatch.setattr(vllm_engine, "flush_cache", lambda: calls.append("clear"))
+    monkeypatch.setattr(vllm_engine, "_make_request", lambda *a, **kw: calls.append("load"))
+    vllm_engine.start_weight_update()
+    assert calls == ["clear", "load"]
 
 
 @pytest.mark.unit
@@ -223,7 +273,8 @@ def test_build_vllm_cmd_injects_worker_extension_for_dedicated_mtp(vllm_args, mo
 
 
 @pytest.mark.unit
-def test_build_mooncake_kv_transfer_config_uses_disaggregation_port(vllm_args):
+def test_build_mooncake_kv_transfer_config_uses_disaggregation_port(vllm_args, monkeypatch):
+    monkeypatch.setattr(mod, "is_npu", lambda: True)
     vllm_args.disaggregation_backend = "mooncake"
     vllm_args.rollout_external = False
     server_args = mod._compute_server_args(
@@ -246,7 +297,8 @@ def test_build_mooncake_kv_transfer_config_uses_disaggregation_port(vllm_args):
 
 
 @pytest.mark.unit
-def test_build_vllm_cmd_injects_mooncake_kv_transfer_config(vllm_args):
+def test_build_vllm_cmd_injects_mooncake_kv_transfer_config(vllm_args, monkeypatch):
+    monkeypatch.setattr(mod, "is_npu", lambda: True)
     vllm_args.disaggregation_backend = "mooncake"
     vllm_args.rollout_external = False
     server_args = mod._compute_server_args(
@@ -557,6 +609,7 @@ def test_resume_memory_occupation_wake_tags_query(vllm_engine, monkeypatch):
 
     assert len(seen) == 1
     assert seen[0][1] == [("tags", "weights")]
+    assert seen[0][2] == mod._MEMORY_CONTROL_TIMEOUT_SECONDS
 
 
 @pytest.mark.unit
@@ -593,7 +646,7 @@ def test_resume_memory_occupation_posts_wake_even_when_sleep_disabled(vllm_engin
     monkeypatch.setattr(mod.requests, "post", fake_post)
 
     assert vllm_engine.resume_memory_occupation() == {"ok": True, "sleep_mode": True}
-    assert seen == [("http://127.0.0.1:8765/wake_up", None, 30, None)]
+    assert seen == [("http://127.0.0.1:8765/wake_up", None, mod._MEMORY_CONTROL_TIMEOUT_SECONDS, None)]
 
 
 @pytest.mark.unit
