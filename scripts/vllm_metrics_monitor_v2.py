@@ -20,7 +20,8 @@
 
 * **KV 使用率和 prefix cache 命中率直接取 Prometheus。** dashboard 不从日志
   文本反推，分别使用 ``vllm:kv_cache_usage_perc`` 和累计的
-  ``prefix_cache_hits_total / prefix_cache_queries_total``。
+  ``(prefix_cache_hits_total + external_prefix_cache_hits_total) /``
+  ``prefix_cache_queries_total``，即 NPU+CPU 联合 token 命中率。
 
 * **扫描不能骚扰非 HTTP 端口。** 同一区间里还挤着 Mooncake 的 KV 握手端口
   （vime 给每个 engine 分配 ``port`` / ``port+1`` (nccl) / ``port+2 .. port+1+tp``
@@ -301,8 +302,9 @@ def update_engine(key: str, raw: dict | None) -> dict:
         throughput = delta / elapsed if elapsed > 0 else 0.0
 
     prefix_hits = raw.get("vllm:prefix_cache_hits_total", 0.0)
+    external_hits = raw.get("vllm:external_prefix_cache_hits_total", 0.0)
     prefix_queries = raw.get("vllm:prefix_cache_queries_total", 0.0)
-    prefix_hit = prefix_hits / prefix_queries if prefix_queries > 0 else None
+    prefix_hit = (prefix_hits + external_hits) / prefix_queries if prefix_queries > 0 else None
     kv_usage = raw.get("vllm:kv_cache_usage_perc")
 
     eng.update(

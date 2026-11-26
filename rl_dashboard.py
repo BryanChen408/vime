@@ -77,7 +77,8 @@ VLLM_STATS_RE = re.compile(
     r"Engine \d+: Avg prompt throughput: ([\d.]+) tokens/s, "
     r"Avg generation throughput: ([\d.]+) tokens/s, "
     r"Running: (\d+) reqs, Waiting: (\d+) reqs, "
-    r"GPU KV cache usage: ([\d.]+)%, Prefix cache hit rate: ([\d.]+)%")
+    r"GPU KV cache usage: ([\d.]+)%, Prefix cache hit rate: ([\d.]+)%"
+    r"(?:, External prefix cache hit rate: ([\d.]+)%)?")
 # vLLM 行自带时间戳 "INFO 09-22 14:52:38"(MM-DD,无年份;只用于算数据年龄)
 VLLM_LINE_TS_RE = re.compile(r"INFO (\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})")
 # held-out eval line: "rollout.py:1288 - eval <rollout_id>: {'eval/<ds>': <reward>, ...}"
@@ -382,6 +383,8 @@ def update_log():
             # 注:Ray 会把内容相同的行折叠成 "[repeated Nx across cluster]",
             # 可见行的时间戳是首次出现时刻,年龄最多滞后一个去重窗口。
             ip, pid = m.group(2), m.group(1)
+            local_hit = float(m.group(8)) / 100.0
+            external_hit = float(m.group(9) or 0.0) / 100.0
             STATE["vllm_log"].setdefault(ip, {})[pid] = {
                 "pid": pid,
                 "prompt_tps": float(m.group(3)),
@@ -389,7 +392,7 @@ def update_log():
                 "running": int(m.group(5)),
                 "waiting": int(m.group(6)),
                 "kv": float(m.group(7)) / 100.0,
-                "hit": float(m.group(8)) / 100.0,
+                "hit": local_hit + (1.0 - local_hit) * external_hit,
                 "ts": _vllm_line_epoch(line) or time.time(),
             }
             continue
@@ -752,10 +755,11 @@ def _preemption_snapshot():
             count = metrics.get("num_preemptions_total")
             queries = metrics.get("prefix_cache_queries_total")
             hits = metrics.get("prefix_cache_hits_total")
+            external_hits = metrics.get("external_prefix_cache_hits_total", 0.0)
             row.update(alive=True, count=int(count) if count is not None else None,
                        running=metrics.get("num_requests_running"), waiting=metrics.get("num_requests_waiting"),
                        kv_usage=metrics.get("kv_cache_usage_perc"),
-                       prefix_hit=hits / queries if hits is not None and queries else None,
+                       prefix_hit=(hits + external_hits) / queries if hits is not None and queries else None,
                        generation_total=metrics.get("generation_tokens_total"), sampled_at=time.time())
         except (OSError, ValueError):
             pass
@@ -1678,7 +1682,7 @@ th{font-size:11px;color:var(--muted);font-weight:600;text-align:left;padding:2px
   <div class=grid>
     <div class=card><h2>🖥️ NPU load (AICore% / HBM%)</h2><div id=npu_cluster class=nodegrid></div></div>
     <div class=card><h2>⚡ 推理引擎负载 · 按机器 IP 分组</h2>
-      <div class=cachelegend>KV=当前缓存块占用率；Prefix命中=KV cache 前缀复用率；抢占=引擎启动以来累计次数，重启后重新计数。— 表示暂时无法读取。</div>
+      <div class=cachelegend>KV=当前缓存块占用率；Prefix命中=NPU+CPU token联合复用率（CPU按NPU未命中部分折算）；抢占=引擎启动以来累计次数，重启后重新计数。— 表示暂时无法读取。</div>
       <div id=engine_cluster class=nodegrid></div>
     </div>
     <div class=card><h2>🧠 Host CPU memory · 训练阶段</h2><div id=host></div>
