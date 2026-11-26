@@ -2814,6 +2814,10 @@ class AsyncPolarRolloutWorker:
                         f"{self.config.rollout_server_url}/rollout/admin/tasks/cancel",
                         json={"task_ids": task_ids, "reason": "group_unacceptable"},
                     )
+                    payload = response.json()
+                    if payload.get("cancel_accepted") is True:
+                        with self._state_lock:
+                            self._discarding_task_ids.difference_update(task_ids)
                     response.raise_for_status()
                     payload = response.json()
                     if payload.get("all_acknowledged") is True and payload.get("cleanup_confirmed") is True:

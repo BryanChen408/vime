@@ -69,3 +69,30 @@ def test_vime_drain_does_not_wait_for_discard_resource_reservations():
     w._maybe_mark_policy_update_drain_complete({}, {}, set())
     assert w._policy_update_drain_complete.is_set()
     assert w._session_pool_admission_count({},set())==1
+
+
+def test_rejected_group_is_not_admitted_for_more_units():
+    _, w = worker_module()
+    rejected = NS(group_id=1, rejected_reason="group cannot reach acceptance", partial=True)
+    accepted = NS(group_id=2, rejected_reason=None, partial=True)
+    assert w._current_partial_group({1: rejected, 2: accepted}) is accepted
+    assert w._current_partial_group({1: rejected}) is None
+
+
+def test_cancel_accepted_releases_capacity_before_cleanup_confirmation():
+    async def run():
+        env, w = worker_module()
+        w._discarding_task_ids = {"a"}
+        calls = []
+        async def handler(req):
+            calls.append(req)
+            if len(calls) == 1:
+                assert w._discarding_task_ids == {"a"}
+                return httpx.Response(409, json={"cancel_accepted": True, "all_acknowledged": False, "cleanup_confirmed": False})
+            assert not w._discarding_task_ids
+            return httpx.Response(200, json={"cancel_accepted": True, "all_acknowledged": True, "cleanup_confirmed": True})
+        real = httpx.AsyncClient
+        env["httpx"] = NS(AsyncClient=lambda **kw: real(transport=httpx.MockTransport(handler), **kw), HTTPError=httpx.HTTPError)
+        await asyncio.wait_for(w._finish_group_discard_cleanup(7, ["a"]), 5)
+        assert len(calls) == 2 and not w._discarding_task_ids
+    asyncio.run(run())
