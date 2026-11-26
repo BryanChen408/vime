@@ -279,7 +279,7 @@ if [ "${FEAT_DSPARK:-0}" = "1" ]; then
       echo "[FATAL] Frozen DSpark cannot be combined with FEAT_MTP" >&2
       exit 1
    fi
-   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/checkpoint_sweep_ctx512k_20261118/models/epoch1_end}
+   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/checkpoint_sweep_ctx512k_20261118/models/checkpoint_best}
    DSPARK_NUM_TOKENS=${DSPARK_NUM_TOKENS:-7}
    DSPARK_WINDOW_SIZE=${DSPARK_WINDOW_SIZE:-1024}
    [ -f "${DSPARK_MODEL}/config.json" ] && [ -f "${DSPARK_MODEL}/model.safetensors" ] || {
@@ -381,7 +381,7 @@ fi
 
 OPTIMIZER_ARGS=(
    --optimizer adam
-   --lr 5e-6
+   --lr 1e-6
    --lr-decay-style constant
    --weight-decay 0.1
    --adam-beta1 0.9
