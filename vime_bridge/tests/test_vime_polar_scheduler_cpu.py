@@ -57,13 +57,18 @@ def test_g2_1_policy_version_freeze_reproduced_and_fix_validated():
     assert worker.config.max_off_policy_steps == 3   # 2 + 1
     assert worker._policy_version == 0
 
-    # BUG repro: only set_rollout_context advances rollout_id; version stays frozen.
+    # Fresh start: rollout and policy stay aligned.
     for rid in range(0, 5):
         worker.set_rollout_context(rid)
-    assert worker._policy_version == 0
-    staleness_frozen = worker._current_rollout_id - worker._policy_version  # 4 - 0
-    assert staleness_frozen == 4
-    assert staleness_frozen > worker.config.max_off_policy_steps  # -> group dropped -> hang
+    assert worker._policy_version == 4
+    assert max(0, worker._current_rollout_id - worker._policy_version) <= worker.config.max_off_policy_steps
+
+    # Resume starts at 4; an older context cannot downgrade policy.
+    resumed = AsyncPolarRolloutWorker(_polar_args(start_rollout_id=4), _DummyDataSource())
+    resumed.set_rollout_context(4)
+    assert resumed._policy_version == 4
+    resumed.set_rollout_context(2)
+    assert resumed._policy_version == 4
 
     # FIX: our train_async calls update_policy_version(rid+1) after each update_weights.
     worker2 = AsyncPolarRolloutWorker(args, _DummyDataSource())

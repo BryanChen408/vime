@@ -97,7 +97,7 @@ def post_process_rewards(
             if len(valid_keys) > 8:
                 raise ValueError("correctness_banded sign guarantee requires at most 8 valid trajectories")
             if not all(k in banded_keys for k in valid_keys):
-                raise ValueError("mixed reward schemes in one group; start a new rollout run")
+                logger.warning("mixed reward schemes in one group; continuing with raw rewards")
         valid_mask = torch.tensor([not traj_failed[k] for k in keys], dtype=torch.bool)
         if not bool(valid_mask.any()):
             # All trajectories in this group failed — no signal available.

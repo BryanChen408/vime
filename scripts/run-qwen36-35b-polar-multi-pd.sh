@@ -115,6 +115,8 @@ export HYDRA_FULL_ERROR=1
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export TASK_QUEUE_ENABLE=1                     # 必须 0:=1 会让 GDN/ring-attn 训练出 NaN
 export TORCHDYNAMO_DISABLE=1                   # 昇腾 inductor get_gpu_type() 断言 → 走 eager
+export VLLM_DISABLE_COMPILE_CACHE=1
+export VLLM_USE_AOT_COMPILE=0
 export CPU_AFFINITY_CONF=${CPU_AFFINITY_CONF:-1}   # NPU 邻近 NUMA 绑核,降延迟抖动
 export QWEN36_CP_MODE=ulysses
 export QWEN36_CAUSAL_CONV1D_IMPL=triton
@@ -209,10 +211,11 @@ publish_observer_log_pointer() {
 CKPT_ARGS=(
    --hf-checkpoint ${HF_CKPT:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020-bf16}
    --ref-load ${REF_LOAD:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020_torch_dist}
+   --load ${LOAD:-/workspace/Qwen3.6-35B-A3B_vime_polar}
    --save ${SAVE:-/workspace/Qwen3.6-35B-A3B_vime_polar}/
    --save-hf "${SAVE_HF:-/workspace/Qwen3.6-35B-A3B_vime_polar/new_rollout_{rollout_id}}"
-   --save-interval 5
-   --no-save-optim
+   --save-interval 4
+   --save-retain-interval 4
    --megatron-to-hf-mode raw
    # FEAT_OPT2=1 → --optimization-level 2(对齐 slime 默认,激活 MindSpeed level-2 fusion,含 moe-permute
    #   的 dummy-TE 桩 + NPU 融合算子);默认 0 = 现 proven-healthy 态。opt2 是 blast-radius 项,须验 token-faith+GDN。
@@ -416,7 +419,7 @@ VLLM_ARGS=(
    --vllm-max-num-seqs "${VLLM_MAX_NUM_SEQS:-96}"
    --vllm-max-model-len "${VLLM_MAX_MODEL_LEN:-131072}"
    --vllm-enable-sleep-mode
-   --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+   --vllm-compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","inductor_compile_config":{"force_disable_caches":true}}'
    --vllm-max-num-batched-tokens "${VLLM_MAX_NUM_BATCHED_TOKENS:-16384}"
    ${OFFLOAD_ARGS[@]+"${OFFLOAD_ARGS[@]}"}
    # renderer 多 worker(前端渲染/tokenize 并行,长 prompt 提速)。注意必须与 mm-processor-cache-gb 0 同开:
@@ -625,6 +628,60 @@ if [ "${PROFILE_OP:-0}" = "1" ]; then
 fi
 echo "[feat] yarn=${FEAT_YARN} async=${FEAT_ASYNC_SCHED:-0} flashcomm1=${FEAT_FLASHCOMM1:-0} ep=${EP_ON} prefix_cache=${FEAT_PREFIX_CACHE:-0} multistream=${FEAT_MULTISTREAM_SHARED_EXPERT:-0} static_kernel=${FEAT_STATIC_KERNEL:-0} hccl_aiv=${FEAT_HCCL_AIV:-0} lb_proxy=${FEAT_LB_PROXY:-0} dp_external_lb=${FEAT_DP_EXTERNAL_LB:-0} balance_sched=${FEAT_BALANCE_SCHED:-0} train_expandable=${FEAT_TRAIN_EXPANDABLE:-0} vllm_keep_expandable=${VIME_VLLM_KEEP_EXPANDABLE:-0} opt2=${FEAT_OPT2:-0} cross_dp_ep=${FEAT_CROSS_DP_EP:-0}"
 
+prepare_resume_artifacts() {
+   # Only an explicitly requested resume changes the startup path. Fresh runs keep
+   # the original checkpoint and launch behavior.
+   [ -n "${LOAD:-}" ] || { echo "[resume] LOAD is unset; fresh-run baseline preserved"; return 0; }
+   local tracker="${LOAD}/latest_checkpointed_iteration.txt"
+   [ -f "$tracker" ] || { echo "[FATAL] resume checkpoint tracker missing: $tracker" >&2; return 1; }
+   local iteration iter_dir hf_dir required
+   iteration=$(cat "$tracker")
+   [[ "$iteration" =~ ^[0-9]+$ ]] || { echo "[FATAL] invalid resume iteration: $iteration" >&2; return 1; }
+   printf -v iter_dir 'iter_%07d' "$iteration"
+   hf_dir="new_rollout_${iteration}"
+   for required in \
+      "${iter_dir}/metadata.json" \
+      "${iter_dir}/common.pt" \
+      "${iter_dir}/.metadata" \
+      "rollout/global_dataset_state_dict_${iteration}.pt" \
+      "${hf_dir}/config.json"; do
+      [ -e "${LOAD}/${required}" ] || { echo "[FATAL] resume artifact missing: ${LOAD}/${required}" >&2; return 1; }
+   done
+   compgen -G "${LOAD}/${hf_dir}/model-*.safetensors" > /dev/null || {
+      echo "[FATAL] no HF safetensors found under ${LOAD}/${hf_dir}" >&2
+      return 1
+   }
+
+   local transfer=() required remote_hash local_hash remote_count local_count
+   for required in \
+      "${iter_dir}/metadata.json" \
+      "${iter_dir}/common.pt" \
+      "${iter_dir}/.metadata" \
+      "rollout/global_dataset_state_dict_${iteration}.pt"; do
+      local_hash=$(sha256sum "${LOAD}/${required}" | awk '{print $1}')
+      remote_hash=$(ssh -o BatchMode=yes -o ConnectTimeout=10 80.48.7.57 \
+         "sha256sum '${LOAD}/${required}' 2>/dev/null" | awk '{print $1}')
+      [[ "$remote_hash" != "$local_hash" ]] && transfer+=("$required")
+   done
+   remote_hash=$(ssh -o BatchMode=yes -o ConnectTimeout=10 80.48.7.57 \
+      "cat '${LOAD}/latest_checkpointed_iteration.txt' 2>/dev/null" || true)
+   [[ "$remote_hash" != "$iteration" ]] && transfer+=(latest_checkpointed_iteration.txt)
+
+   local_count=$(find "${LOAD}/${hf_dir}" -maxdepth 1 -name 'model-*.safetensors' | wc -l)
+   remote_count=$(ssh -o BatchMode=yes -o ConnectTimeout=10 80.48.7.57 \
+      "find '${LOAD}/${hf_dir}' -maxdepth 1 -name 'model-*.safetensors' 2>/dev/null | wc -l")
+   [[ "$remote_count" != "$local_count" ]] && transfer+=("$hf_dir")
+
+   if [ "${#transfer[@]}" -eq 0 ]; then
+      echo "[resume] all required artifacts already exist on 57; skip transfer"
+      return 0
+   fi
+   echo "[resume] sync missing artifacts to 80.48.7.57: ${transfer[*]}"
+   tar -C "$LOAD" -cf - "${transfer[@]}" |
+      ssh -o BatchMode=yes -o ConnectTimeout=10 80.48.7.57 \
+         "docker exec -i polar_can tar -C '${LOAD}' -xf -"
+}
+
 # ─── 清本节点 rollout 卡残留(只清 $ASCEND_RT_VISIBLE_DEVICES 钉的卡)───
 # 上个 run 异常结束后,vllm 栈(ray::VLLMEngine / vllm serve / EngineCore / Worker)
 # 可能变成孤儿进程:占着 HBM(实测 55GB/卡)和 15000 端口,ray stop 清不干净。
@@ -670,6 +727,7 @@ cleanup_rollout_residue() {
 ulimit -n 524288 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
    ray stop --force
+   prepare_resume_artifacts
    rm -rf "${RAY_TEMP_DIR}"
    cleanup_rollout_residue
    ray start --head --port "${RAY_PORT}" --dashboard-host=0.0.0.0 --node-ip-address="${CURRENT_IP}" --dashboard-port="${RAY_DASHBOARD_PORT}" --num-gpus="${NPUS_PER_NODE}" --resources='{"NPU": '"${NPUS_PER_NODE}"'}' --temp-dir="${RAY_TEMP_DIR}" --disable-usage-stats

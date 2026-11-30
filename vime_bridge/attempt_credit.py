@@ -58,9 +58,11 @@ def enabled() -> bool:
 
 
 def outcome_only(sample: Any) -> bool:
-    """Banded operator rewards already include bounded stage progress."""
+    """Banded or unscored results need no independent attempt additions."""
     polar = (getattr(sample, "metadata", None) or {}).get("polar") or {}
-    evaluation = (polar.get("trajectory_metadata") or {}).get("evaluation") or {}
+    evaluation = (polar.get("trajectory_metadata") or {}).get("evaluation")
+    if evaluation is None:
+        return True
     return evaluation.get("reward_scheme") == "correctness_banded"
 
 
