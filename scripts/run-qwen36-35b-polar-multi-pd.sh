@@ -211,11 +211,11 @@ publish_observer_log_pointer() {
 CKPT_ARGS=(
    --hf-checkpoint ${HF_CKPT:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020-bf16}
    --ref-load ${REF_LOAD:-/home/docker/Qwen3.6-35B-A3B-agentical-ascendc-hf-YaRN-525k-15020_torch_dist}
-   --load ${LOAD:-/workspace/Qwen3.6-35B-A3B_vime_polar}
    --save ${SAVE:-/workspace/Qwen3.6-35B-A3B_vime_polar}/
    --save-hf "${SAVE_HF:-/workspace/Qwen3.6-35B-A3B_vime_polar/new_rollout_{rollout_id}}"
-   --save-interval 4
-   --save-retain-interval 4
+   --load /home/docker/Qwen3.6-35B-A3B_vime_polar
+   --save-interval 2
+   --save-retain-interval 2
    --megatron-to-hf-mode raw
    # FEAT_OPT2=1 → --optimization-level 2(对齐 slime 默认,激活 MindSpeed level-2 fusion,含 moe-permute
    #   的 dummy-TE 桩 + NPU 融合算子);默认 0 = 现 proven-healthy 态。opt2 是 blast-radius 项,须验 token-faith+GDN。
@@ -282,7 +282,7 @@ if [ "${FEAT_DSPARK:-0}" = "1" ]; then
       echo "[FATAL] Frozen DSpark cannot be combined with FEAT_MTP" >&2
       exit 1
    fi
-   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/checkpoint_sweep_ctx512k_20261118/models/checkpoint_best}
+   DSPARK_MODEL=${DSPARK_MODEL:-/home/docker/epoch4_end}
    DSPARK_NUM_TOKENS=${DSPARK_NUM_TOKENS:-7}
    DSPARK_WINDOW_SIZE=${DSPARK_WINDOW_SIZE:-1024}
    [ -f "${DSPARK_MODEL}/config.json" ] && [ -f "${DSPARK_MODEL}/model.safetensors" ] || {

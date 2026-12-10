@@ -47,6 +47,8 @@ LOG_POINTER = os.environ.get(
 # 回退日志目录:默认两个候选(pd 时代的 /home/docker/logs + 混合部署的
 # /mnt/pipeline-data/train_log);可用 RL_LOG_DIRS="dir1:dir2" 覆盖。
 LOG_DIRS = os.environ.get("RL_LOG_DIRS", "/home/docker/logs:/mnt/pipeline-data/train_log").split(":")
+# Optional history for left-side charts. The right-hand live log stays on latest_log().
+HISTORY_LOGS = [p for p in os.environ.get("RL_HISTORY_LOGS", "").split(":") if p]
 POLAR_RUNS = "/home/docker/polar_can/ProRL-Agent-Server/output/ascend_operator/runs"
 PORT = int(os.environ.get("PORT", "6007"))
 LOG_TAIL_INIT = 256 * 1024   # bytes shown on first paint (tail)
@@ -258,7 +260,8 @@ def update_log():
     path = latest_log()
     if path is None:
         return
-    if path != STATE["log_path"]:
+    new_run = path != STATE["log_path"]
+    if new_run:
         # A new run: drop every per-run series. host_hist/host_peak included —
         # a curve carrying the dead run's history makes the trough comparison
         # (leak vs spike) read against the wrong baseline.
@@ -267,6 +270,14 @@ def update_log():
                      integrity_rejects=0)
         STATE["phase"] = {"open": {}, "sglang_ts": 0.0, "latest_ts": 0.0,
                           "elapsed": {}, "round_ts": []}
+    history_text = ""
+    if new_run:
+        for history_path in HISTORY_LOGS:
+            try:
+                with open(history_path, "rb") as history_file:
+                    history_text += history_file.read().decode("utf-8", errors="ignore")
+            except OSError:
+                pass
     try:
         size = os.path.getsize(path)
         if size < STATE["offset"]:          # file rotated/truncated
@@ -279,7 +290,7 @@ def update_log():
         if last_nl == -1:
             return
         STATE["offset"] += last_nl + 1
-        text = chunk[:last_nl].decode("utf-8", errors="ignore")
+        text = history_text + chunk[:last_nl].decode("utf-8", errors="ignore")
     except OSError:
         return
 
